@@ -674,13 +674,13 @@ export class Market {
     const moves = this.db.all(`SELECT * FROM moves WHERE thread_id = ? ORDER BY id`, t.id);
     return {
       id: t.id as string, status: t.status as string, role: side, listingId: l.id as string, title: l.title as string,
-      photo: this.cover(l.id), askingPrice: major(l.price), currency: l.currency as string,
+      photo: this.cover(l.id), category: l.category as string, askingPrice: major(l.price), currency: l.currency as string,
       currentOffer: t.amount == null ? null : major(t.amount), yourTurn: t.status === "open" && t.turn === side,
       with: { name: firstName(other.name), ...this.reputation(side === "buyer" ? t.seller_id : t.buyer_id) },
       ...(side === "seller" ? { minPrice: major(l.floor), belowMinimum: t.amount != null && t.amount < l.floor } : {}),
       expiresAt: iso(t.status === "open" ? t.expires_at : null), startedAt: iso(t.created_at), updatedAt: iso(t.updated_at),
       moves: moves.map((m) => ({
-        by: m.side === side ? "you" : "them", kind: m.kind as string, amount: m.amount == null ? null : major(m.amount),
+        by: (m.side === side ? "you" : "them") as "you" | "them", kind: m.kind as string, amount: m.amount == null ? null : major(m.amount),
         message: m.message as string, agent: m.agent_name as string, at: iso(m.at),
       })),
     };
@@ -891,7 +891,8 @@ export class Market {
     return {
       id: a.id as string, kind: a.kind as string, status: a.status as string, role, amount: major(a.amount), currency: a.currency as string,
       reasons: JSON.parse(a.reasons) as Reason[], message: a.message as string, agent: a.agent_name as string,
-      listingId: l.id as string, title: l.title as string, photo: this.cover(l.id), askingPrice: major(l.price),
+      listingId: l.id as string, title: l.title as string, photo: this.cover(l.id), category: l.category as string, askingPrice: major(l.price),
+      with: a.thread_id || role === "buyer" ? firstName(this.db.get(`SELECT u.name FROM users u WHERE u.id = ?`, role === "buyer" ? l.seller_id : this.thread(a.thread_id).buyer_id)!.name) : "",
       ...(role === "seller" ? { minPrice: major(l.floor) } : {}),
       threadId: a.thread_id as string | null, createdAt: iso(a.created_at), expiresAt: iso(a.expires_at),
     };
@@ -1103,7 +1104,7 @@ export class Market {
     const theirs = this.db.get(`SELECT stars, text FROM ratings WHERE deal_id = ? AND by_id = ?`, d.id, otherId);
     return {
       id: d.id as string, status: d.status as string, role: side, listingId: l.id as string, threadId: d.thread_id as string, title: l.title as string,
-      photo: this.cover(l.id), amount: major(d.amount), askingPrice: major(l.price), currency: d.currency as string, refunded: major(d.refunded),
+      photo: this.cover(l.id), category: l.category as string, amount: major(d.amount), askingPrice: major(l.price), currency: d.currency as string, refunded: major(d.refunded),
       handover: d.handover as Handover, shipsFrom: `${l.location}, ${l.country}`,
       with: { name: other.name as string, ...this.reputation(otherId) },
       contact: theyShared ? { phone: other.phone as string, address: other.address as string } : null,

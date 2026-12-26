@@ -63,6 +63,7 @@ export async function handleOwner(request: Request, url: URL, market: Market, oa
     return json({ ok: true }, 200, { "Set-Cookie": sessionCookie("", url, 0) });
   }
 
+  if (method === "GET" && path === "/me" && !token) return json({ signedOut: true });
   const user = market.userFromSession(token);
   const me = user.id as string;
   if (method !== "GET") limits.check(`user:${me}`, 120, 60_000);

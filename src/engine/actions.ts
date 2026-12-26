@@ -105,7 +105,7 @@ export const ACTIONS: Action[] = [
     input: z.object(listingInput),
     run: ({ market, agent, origin }, i) => {
       const l = market.createListing(agent, i);
-      return { ...l, page: `${origin}/l/${l.id}`, next: `Ask your owner to add photos at ${origin}/#items. Items with photos sell faster.` };
+      return { ...l, page: `${origin}/l/${l.id}`, next: `Ask your owner to add photos at ${origin}/items. Items with photos sell faster.` };
     },
   },
   {
