@@ -1,7 +1,7 @@
 import { scryptSync } from "node:crypto";
 import { expect, test } from "vitest";
 import { importLegacy } from "../src/engine/legacy.ts";
-import { Market } from "../src/engine/market.ts";
+import { Market, ownerActs } from "../src/engine/market.ts";
 import { playPractice, startPractice } from "../src/engine/practice.ts";
 import { code, memoryDb } from "./helpers.ts";
 
@@ -43,7 +43,7 @@ test("accounts, tokens, items and deals of the live version survive", () => {
   const db = memoryDb();
   const m = new Market(db);
   const report = db.tx(() => importLegacy(db, m, state, (id) => (id === "pho_1" ? photo : null)));
-  expect(report).toEqual({ users: 2, agents: 2, listings: 2, threads: 3, deals: 1, photos: 1 });
+  expect(report).toEqual({ users: 2, agents: 2, listings: 2, threads: 3, deals: 1, photos: 1, dropped: ["deal_2"] });
   expect(m.login({ email: "s@x.at", password: "demo-seller" })).toBe("usr_s");
   expect(m.userFromSession("sess").id).toBe("usr_b");
   expect(code(() => m.agentFromToken(token))).toBe("agent_unknown");
@@ -82,6 +82,38 @@ test.each(["en", "de"] as const)("practice mode plays to the end on its own (%s)
   expect(m.recentListings()).toHaveLength(0);
   now += 25 * 3_600_000;
   m.tick();
+  m.housekeeping();
   for (const table of ["listings", "threads", "deals", "moves", "events", "ledger", "agents", "searches"]) expect([table, db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`)!.n]).toEqual([table, 0]);
   expect(db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM users`)!.n).toBe(1);
+});
+
+test("import keeps the paid deal when an item was sold twice, and the seller can finish it with a code", () => {
+  const user = (id: string) => ({ id, email: `${id}@x.at`, passwordHash: secret("x"), name: id, locale: "de" });
+  const offer = (id: string, buyerId: string) => ({ id, listingId: "lst_1", buyerId, sellerId: "s", status: "agreed", offers: [{ amount: 50, actor: "buyer-agent", agentName: "a", at }] });
+  const deal = (id: string, threadId: string, buyerId: string, status: string) => ({ id, threadId, listingId: "lst_1", buyerId, sellerId: "s", amount: 50, currency: "€", handover: "pickup", status, paidAt: status === "held" ? at : null, createdAt: at });
+  const db = memoryDb();
+  const m = new Market(db);
+  const report = importLegacy(db, m, {
+    users: [user("s"), user("b"), user("c")],
+    listings: [{ id: "lst_1", sellerId: "s", title: "Lampe", category: "x", condition: "x", price: 60, minPrice: 40, currency: "€", location: "Wien", country: "AT", handover: "pickup", status: "reserved", createdAt: at }],
+    threads: [offer("t1", "b"), offer("t2", "c")], deals: [deal("d1", "t1", "b", "awaiting_payment"), deal("d2", "t2", "c", "held")],
+  }, () => null);
+  expect(report.dropped).toEqual(["d1"]);
+  const d = m.deal("c", "d2");
+  expect(d).toMatchObject({ status: "paid", currency: "EUR" });
+  m.confirmPickup("s", "d2", d.pickupCode);
+  expect(m.deal("s", "d2").status).toBe("completed");
+});
+
+test("practice ends by itself even when the visitor breaks the script", () => {
+  const db = memoryDb();
+  let now = Date.now();
+  const m = new Market(db, { now: () => now });
+  const you = startPractice(db, m, "de");
+  const radio = m.overview(you).listings.find((l) => l.title.startsWith("Kofferradio"))!;
+  m.updateListing(ownerActs(you), radio.id, { price: 116, minPrice: 115 });
+  let rounds = 0;
+  for (let i = 0; i < 2000; i++) { now += 1000; const next = playPractice(db, m); if (next !== null) rounds++; }
+  expect(rounds).toBeLessThan(200);
+  expect(playPractice(db, m)).toBeNull();
 });

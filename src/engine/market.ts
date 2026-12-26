@@ -9,6 +9,9 @@ import { fail } from "./errors.ts";
 export type Side = "buyer" | "seller";
 export type Agent = { id: string; user_id: string; name: string };
 export type Reason = "over_deal_limit" | "over_month_limit" | "other_currency" | "country_not_allowed" | "accept_needs_ok" | "below_floor";
+/** The owner acting in the app. May do what an agent must ask for. */
+export const ownerActs = (userId: string): Agent => ({ id: `own_${userId}`, user_id: userId, name: "" });
+const isOwner = (a: Agent) => a.id === `own_${a.user_id}`;
 type Row = Record<string, any>;
 
 export const iso = (ms: number | null | undefined) => (ms == null ? null : new Date(ms).toISOString());
@@ -20,6 +23,7 @@ export function minor(value: unknown, field = "amount"): number {
   if (!Number.isFinite(n) || n <= 0) fail(400, "bad_amount", `${field} must be a number above 0.`);
   if (n > RULES.maxAmount) fail(400, "bad_amount", `${field} must be at most ${RULES.maxAmount}.`);
   const cents = Math.round(n * 100);
+  if (cents < 1) fail(400, "bad_amount", `${field} must be at least 0.01.`);
   if (Math.abs(cents - n * 100) > 1e-6) fail(400, "bad_amount", `${field} can have at most two decimals.`);
   return cents;
 }
@@ -214,6 +218,7 @@ export class Market {
       }
       this.db.run(`UPDATE listings SET status = 'withdrawn' WHERE seller_id = ? AND status IN ('open','reserved')`, userId);
       this.db.run(`DELETE FROM listings_fts WHERE rowid IN (SELECT n FROM listings WHERE seller_id = ?)`, userId);
+      this.db.run(`DELETE FROM search_matches WHERE search_id IN (SELECT id FROM searches WHERE user_id = ?)`, userId);
       for (const table of ["sessions", "limits", "agents", "searches", "approvals", "events", "push_subs", "oauth_grants"]) {
         this.db.run(`DELETE FROM ${table} WHERE user_id = ?`, userId);
       }
@@ -226,9 +231,11 @@ export class Market {
   }
 
   reputation(userId: string) {
-    const r = this.db.get(`SELECT COUNT(*) AS n, AVG(stars) AS avg FROM ratings WHERE about_id = ?`, userId)!;
-    const d = this.db.get(`SELECT COUNT(*) AS n FROM deals WHERE (buyer_id = ?1 OR seller_id = ?1) AND status = 'completed'`, userId)!;
-    return { completedDeals: d.n as number, ratings: r.n as number, averageStars: r.n ? Math.round(r.avg * 10) / 10 : null };
+    const u = this.db.get(`SELECT deals_done, unpaid, stars_n, stars_sum FROM users WHERE id = ?`, userId)!;
+    return {
+      completedDeals: u.deals_done as number, ratings: u.stars_n as number, averageStars: u.stars_n ? Math.round((u.stars_sum / u.stars_n) * 10) / 10 : null,
+      ...(u.unpaid ? { unpaidDeals: u.unpaid as number } : {}),
+    };
   }
 
   // ---------------------------------------------------------------- limits
@@ -248,6 +255,20 @@ export class Market {
     )!.s as number;
   }
 
+  /** Offers that are out and could become a deal at any moment. */
+  private standing(userId: string, currency: string, exceptListing = "") {
+    return this.db.get(
+      `SELECT COALESCE(SUM(t.amount), 0) AS s FROM threads t JOIN listings l ON l.id = t.listing_id WHERE t.buyer_id = ? AND t.status = 'open' AND t.turn = 'seller' AND l.currency = ? AND l.id <> ?`,
+      userId, currency, exceptListing)!.s as number;
+  }
+
+  /** Takes back offers the owner no longer stands behind. */
+  private withdrawStanding(userId: string, which: (t: Row) => boolean) {
+    for (const t of this.db.all(`SELECT t.*, l.currency FROM threads t JOIN listings l ON l.id = t.listing_id WHERE t.buyer_id = ? AND t.status = 'open' AND t.turn = 'seller' ORDER BY t.updated_at`, userId)) {
+      if (which(t)) this.decline(ownerActs(userId), t.id);
+    }
+  }
+
   setLimits(userId: string, input: Row) {
     const now = this.limits(userId);
     const maxDeal = minor(input.maxDeal ?? input.maxSpend ?? now.maxDeal, "maxDeal");
@@ -259,6 +280,15 @@ export class Market {
         `UPDATE limits SET max_deal = ?, max_month = ?, currency = ?, countries = ?, auto_accept = ? WHERE user_id = ?`,
         maxDeal, maxMonth, currencyOf(input.currency ?? now.currency), JSON.stringify(countries), (input.autoAccept ?? now.autoAccept) ? 1 : 0, userId,
       );
+      if (maxDeal < minor(now.maxDeal) || maxMonth < minor(now.maxMonth)) {
+        let total = this.spent(userId, now.currency);
+        this.withdrawStanding(userId, (t) => {
+          if (t.currency !== now.currency) return false;
+          const over = t.amount > maxDeal || total + t.amount > maxMonth;
+          if (!over) total += t.amount;
+          return over;
+        });
+      }
       this.touch(userId);
     });
     return this.limits(userId);
@@ -271,7 +301,7 @@ export class Market {
     if (listing.currency !== l.currency) reasons.push("other_currency");
     else {
       if (amount > l.max_deal) reasons.push("over_deal_limit");
-      if (this.spent(userId, l.currency) + amount > l.max_month) reasons.push("over_month_limit");
+      if (this.spent(userId, l.currency) + this.standing(userId, l.currency, listing.id) + amount > l.max_month) reasons.push("over_month_limit");
     }
     const countries = JSON.parse(l.countries) as string[];
     if (countries.length && !countries.includes(listing.country)) reasons.push("country_not_allowed");
@@ -280,7 +310,7 @@ export class Market {
 
   // ---------------------------------------------------------------- agents
 
-  connectAgent(userId: string, name: unknown, kind = "token") {
+  connectAgent(userId: string, name: unknown, kind = "token", clientId: string | null = null) {
     this.user(userId);
     const clean = text(name, "agent name", 40, true);
     const active = this.db.get(`SELECT COUNT(*) AS n FROM agents WHERE user_id = ? AND revoked_at IS NULL`, userId)!.n;
@@ -289,8 +319,8 @@ export class Market {
     const id = newId("agt");
     this.change(() => {
       this.db.run(
-        `INSERT INTO agents (id, user_id, name, kind, token_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-        id, userId, clean, kind, kind === "token" ? sha256(token) : null, this.now(),
+        `INSERT INTO agents (id, user_id, name, kind, client_id, token_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        id, userId, clean, kind, clientId, kind === "token" ? sha256(token) : null, this.now(),
       );
       this.touch(userId, "agent_connected");
     });
@@ -298,9 +328,10 @@ export class Market {
   }
 
   revokeAgent(userId: string, agentId: string) {
-    const agent = this.db.get(`SELECT id FROM agents WHERE id = ? AND user_id = ?`, agentId, userId);
+    const agent = this.db.get(`SELECT id, name FROM agents WHERE id = ? AND user_id = ?`, agentId, userId);
     if (!agent) fail(404, "agent_not_found", "Agent not found.");
     this.change(() => {
+      this.withdrawStanding(userId, (t) => this.db.get(`SELECT agent_name AS n FROM moves WHERE thread_id = ? AND side = 'buyer' AND amount IS NOT NULL ORDER BY id DESC LIMIT 1`, t.id)?.n === agent.name);
       this.db.run(`UPDATE agents SET revoked_at = COALESCE(revoked_at, ?), token_hash = NULL, legacy_hash = NULL WHERE id = ?`, this.now(), agentId);
       this.db.run(`DELETE FROM oauth_grants WHERE agent_id = ?`, agentId);
       this.touch(userId);
@@ -318,7 +349,7 @@ export class Market {
     }
     if (!agent && name && /^[0-9a-f]{48}$/.test(token)) {
       // Tokens from the first version were salted; move them to the indexed form on first use.
-      agent = this.db.all(`SELECT * FROM agents WHERE legacy_hash IS NOT NULL AND name = ? AND revoked_at IS NULL LIMIT 20`, name)
+      agent = this.db.all(`SELECT * FROM agents WHERE legacy_hash IS NOT NULL AND name = ? AND revoked_at IS NULL LIMIT 200`, name)
         .find((row) => checkPassword(token, row.legacy_hash));
       if (agent) this.db.run(`UPDATE agents SET token_hash = ?, legacy_hash = NULL WHERE id = ?`, sha256(token), agent.id);
     }
@@ -358,11 +389,16 @@ export class Market {
       id: l.id as string, title: l.title as string, description: l.description as string, category: l.category as string, condition: l.condition as string,
       price: major(l.price), currency: l.currency as string, location: l.location as string, country: l.country as string,
       handover: l.handover as Handover, shipsTo: JSON.parse(l.ships_to) as string[], status: l.status as string,
-      photos: this.db.all(`SELECT id FROM photos WHERE listing_id = ? ORDER BY pos, created_at`, l.id).map((p) => `/photos/${p.id}`),
+      photos: this.photosOf(l),
       seller: { name: firstName(seller.name), ...this.reputation(seller.id) },
       listedAt: iso(l.created_at), expiresAt: iso(l.expires_at),
       ...(mine ? { yours: true, minPrice: major(l.floor), agent: l.agent_name as string } : {}),
     };
+  }
+
+  private photosOf(l: Row): string[] {
+    if (l.sample) return [`/practice/${l.sample}.jpg`];
+    return this.db.all(`SELECT id FROM photos WHERE listing_id = ? ORDER BY pos, created_at`, l.id).map((p) => `/photos/${p.id}`);
   }
 
   private listingFields(input: Row, current?: Row) {
@@ -393,6 +429,8 @@ export class Market {
     const f = this.listingFields(input);
     const open = this.db.get(`SELECT COUNT(*) AS n FROM listings WHERE seller_id = ? AND status = 'open'`, user.id)!.n;
     if (open >= RULES.maxOpenListings) fail(409, "too_many_listings", `At most ${RULES.maxOpenListings} open listings per person.`);
+    const today = this.db.get(`SELECT COUNT(*) AS n FROM listings WHERE seller_id = ? AND created_at > ?`, user.id, this.now() - 86_400_000)!.n;
+    if (today >= RULES.maxListingsPerDay) fail(429, "too_many_listings", `At most ${RULES.maxListingsPerDay} new listings per day.`);
     const id = newId("lst");
     const now = this.now();
     return this.change(() => {
@@ -415,6 +453,11 @@ export class Market {
     if (!["open", "expired", "withdrawn"].includes(l.status)) fail(409, "listing_not_editable", "This item is reserved or sold and cannot be changed.");
     const f = this.listingFields(input, l);
     const now = this.now();
+    if (!isOwner(agent) && (f.floor < l.floor || f.price < l.floor)) {
+      fail(403, "owner_only", `Only your owner can go below the lowest price of ${major(l.floor)} ${l.currency}. Ask them to change it on the control page under Items.`);
+    }
+    const same = (["title", "description", "category", "condition", "location", "country", "handover"] as const).every((k) => f[k] === l[k]) && f.ships === l.ships_to;
+    if (!same) this.assertNobodyDecides(l);
     return this.change(() => {
       this.db.run(
         `UPDATE listings SET title = ?, category = ?, condition = ?, price = ?, floor = ?, location = ?, country = ?, handover = ?, ships_to = ?, description = ?, updated_at = ?,
@@ -424,6 +467,9 @@ export class Market {
       );
       const row = this.db.get(`SELECT * FROM listings WHERE id = ?`, id)!;
       this.index(row);
+      this.db.run(`UPDATE approvals SET status = 'superseded' WHERE listing_id = ? AND thread_id IS NULL AND status = 'waiting' AND (? OR amount > ?)`, id, same ? 0 : 1, f.price);
+      // Nobody pays more than the asking price: higher prices on the table become the new one.
+      for (const t of this.db.all(`SELECT * FROM threads WHERE listing_id = ? AND status = 'open' AND amount > ?`, id, f.price)) this.setOffer(t, row, "seller", "counter", f.price, "", agent.name);
       if (row.status === "open") this.matchSearches(row);
       this.touch(l.seller_id);
       return this.listingView(row, l.seller_id);
@@ -440,6 +486,14 @@ export class Market {
     });
   }
 
+  /** While offers are running, both sides must be able to rely on what the item is. */
+  private assertNobodyDecides(l: Row) {
+    if (["reserved", "sold"].includes(l.status)) fail(409, "listing_not_editable", "This item is reserved or sold and cannot be changed.");
+    if (this.db.get(`SELECT 1 FROM threads WHERE listing_id = ? AND status = 'open' AND amount IS NOT NULL`, l.id)) {
+      fail(409, "offers_running", "There are offers on this item. Until they end you can only change prices and add photos.");
+    }
+  }
+
   private ownListing(userId: string, id: string) {
     const l = this.db.get(`SELECT * FROM listings WHERE id = ? AND seller_id = ?`, id, userId);
     return l ?? fail(404, "listing_not_found", "You have no listing with this id.");
@@ -448,6 +502,7 @@ export class Market {
   private closeListing(l: Row, status: "withdrawn" | "sold" | "expired") {
     this.db.run(`UPDATE listings SET status = ?, updated_at = ? WHERE id = ?`, status, this.now(), l.id);
     this.db.run(`DELETE FROM listings_fts WHERE rowid = ?`, l.n);
+    this.db.run(`UPDATE approvals SET status = 'superseded' WHERE listing_id = ? AND status = 'waiting'`, l.id);
     for (const t of this.db.all(`SELECT * FROM threads WHERE listing_id = ? AND status = 'open'`, l.id)) {
       this.db.run(`UPDATE threads SET status = 'closed', turn = NULL, updated_at = ? WHERE id = ?`, this.now(), t.id);
       this.supersede(t.id);
@@ -464,7 +519,7 @@ export class Market {
   searchListings(userId: string, q: Row) {
     const user = this.user(userId);
     const limit = Math.min(Math.max(Number(q.limit) || 20, 1), 50);
-    const offset = Math.max(Number.parseInt(String(q.cursor ?? "0"), 10) || 0, 0);
+    const offset = Math.min(Math.max(Number.parseInt(String(q.cursor ?? "0"), 10) || 0, 0), 5000);
     const where = [`l.realm = ?`, `l.status = 'open'`];
     const args: any[] = [user.realm];
     if (q.category) { where.push(`l.category = ?`); args.push(String(q.category).toLowerCase()); }
@@ -505,7 +560,7 @@ export class Market {
     if (!words.length) fail(400, "missing_field", "q is required.");
     const currency = currencyOf(q.currency);
     const like = words.map(() => `(l.title LIKE ?)`).join(" AND ");
-    const patterns = ftsRaw(String(q.q)).map((w) => `%${w}%`);
+    const patterns = ftsRaw(String(q.q)).map((w) => `%${w.slice(0, 12)}%`);
     const cat = q.category ? ` AND l.category = '${normalCategory(String(q.category))}'` : "";
     const sold = this.db.all(
       `SELECT d.amount AS a FROM deals d JOIN listings l ON l.id = d.listing_id WHERE d.status = 'completed' AND d.refunded = 0 AND d.currency = ? AND l.realm = ? AND ${like}${cat} ORDER BY d.amount LIMIT 500`,
@@ -524,11 +579,15 @@ export class Market {
 
   addPhoto(userId: string, listingId: string, bytes: Uint8Array) {
     const l = this.ownListing(userId, listingId);
+    if (["reserved", "sold"].includes(l.status)) fail(409, "listing_not_editable", "This item is reserved or sold and cannot be changed.");
     const mime = sniffImage(bytes) ?? fail(415, "bad_photo", "Photos must be JPEG, PNG or WebP.");
     if (bytes.length > RULES.maxPhotoBytes) fail(413, "photo_too_big", "A photo can have at most 3 MB.");
     const count = this.db.get(`SELECT COUNT(*) AS n, MAX(pos) AS last FROM photos WHERE listing_id = ?`, listingId)!;
     if (count.n >= RULES.maxPhotos) fail(409, "too_many_photos", `At most ${RULES.maxPhotos} photos per listing.`);
-    const clean = mime === "image/jpeg" ? stripJpegMetadata(bytes) : bytes;
+    const clean = stripMetadata(bytes, mime);
+    const owner = this.user(userId);
+    if (owner.photo_bytes + clean.length > (owner.realm ? RULES.maxPhotoBytesPractice : RULES.maxPhotoBytesPerPerson)) fail(409, "photo_space", "Your space for photos is used up. Remove some first.");
+    if (this.photoBytesTotal() + clean.length > RULES.maxPhotoBytesTotal) fail(503, "photo_space", "There is no space for more photos right now.");
     const id = newId("pho");
     this.change(() => {
       this.storePhoto(id, userId, listingId, (count.last ?? -1) + 1, mime, clean);
@@ -537,8 +596,17 @@ export class Market {
     return { id, url: `/photos/${id}` };
   }
 
+  private photoBytesTotal() {
+    return Number(this.db.get(`SELECT value FROM meta WHERE key = 'photo_bytes'`)?.value ?? 0);
+  }
+  private countPhotoBytes(userId: string, change: number) {
+    this.db.run(`UPDATE users SET photo_bytes = MAX(0, photo_bytes + ?) WHERE id = ?`, change, userId);
+    this.db.run(`INSERT INTO meta (key, value) VALUES ('photo_bytes', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, String(Math.max(0, this.photoBytesTotal() + change)));
+  }
+
   storePhoto(id: string, userId: string, listingId: string | null, pos: number, mime: string, bytes: Uint8Array) {
     this.db.run(`INSERT INTO photos (id, user_id, listing_id, pos, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, id, userId, listingId, pos, mime, bytes.length, this.now());
+    this.countPhotoBytes(userId, bytes.length);
     const step = 1_000_000;
     for (let i = 0, seq = 0; i < bytes.length; i += step, seq++) {
       this.db.run(`INSERT INTO photo_chunks (photo_id, seq, bytes) VALUES (?, ?, ?)`, id, seq, bytes.slice(i, i + step));
@@ -548,20 +616,36 @@ export class Market {
   removePhoto(userId: string, photoId: string) {
     const p = this.db.get(`SELECT * FROM photos WHERE id = ? AND user_id = ?`, photoId, userId);
     if (!p) fail(404, "photo_not_found", "Photo not found.");
+    const l = this.db.get(`SELECT * FROM listings WHERE id = ?`, p.listing_id);
+    if (l) this.assertNobodyDecides(l);
     this.change(() => {
+      this.countPhotoBytes(userId, -p.size);
       this.db.run(`DELETE FROM photo_chunks WHERE photo_id = ?`, photoId);
       this.db.run(`DELETE FROM photos WHERE id = ?`, photoId);
       this.touch(userId);
     });
   }
 
+  makeCover(userId: string, photoId: string) {
+    const p = this.db.get(`SELECT * FROM photos WHERE id = ? AND user_id = ?`, photoId, userId);
+    if (!p) fail(404, "photo_not_found", "Photo not found.");
+    const first = this.db.get(`SELECT MIN(pos) AS m FROM photos WHERE listing_id = ?`, p.listing_id)!.m;
+    this.change(() => {
+      this.db.run(`UPDATE photos SET pos = ? WHERE id = ?`, first - 1, photoId);
+      this.touch(userId);
+    });
+  }
+
   private dropPhotos(listingId: string) {
+    for (const p of this.db.all(`SELECT user_id, SUM(size) AS s FROM photos WHERE listing_id = ? GROUP BY user_id`, listingId)) this.countPhotoBytes(p.user_id, -p.s);
     this.db.run(`DELETE FROM photo_chunks WHERE photo_id IN (SELECT id FROM photos WHERE listing_id = ?)`, listingId);
     this.db.run(`DELETE FROM photos WHERE listing_id = ?`, listingId);
   }
 
-  photo(id: string) {
-    const p = this.db.get(`SELECT mime, size FROM photos WHERE id = ?`, id);
+  /** Photos of items that were taken down are only for their owner. */
+  photo(id: string, viewer?: () => string) {
+    const p = this.db.get(`SELECT p.*, l.status FROM photos p LEFT JOIN listings l ON l.id = p.listing_id WHERE p.id = ?`, id);
+    if (p && ["withdrawn", "expired"].includes(p.status) && viewer?.() !== p.user_id) fail(404, "photo_not_found", "Photo not found.");
     if (!p) fail(404, "photo_not_found", "Photo not found.");
     const out = new Uint8Array(p.size);
     let at = 0;
@@ -674,7 +758,7 @@ export class Market {
     const moves = this.db.all(`SELECT * FROM moves WHERE thread_id = ? ORDER BY id`, t.id);
     return {
       id: t.id as string, status: t.status as string, role: side, listingId: l.id as string, title: l.title as string,
-      photo: this.cover(l.id), category: l.category as string, askingPrice: major(l.price), currency: l.currency as string,
+      photo: this.cover(l), category: l.category as string, askingPrice: major(l.price), currency: l.currency as string, item: this.facts(l),
       currentOffer: t.amount == null ? null : major(t.amount), yourTurn: t.status === "open" && t.turn === side,
       with: { name: firstName(other.name), ...this.reputation(side === "buyer" ? t.seller_id : t.buyer_id) },
       ...(side === "seller" ? { minPrice: major(l.floor), belowMinimum: t.amount != null && t.amount < l.floor } : {}),
@@ -686,9 +770,13 @@ export class Market {
     };
   }
 
-  private cover(listingId: string): string | null {
-    const p = this.db.get(`SELECT id FROM photos WHERE listing_id = ? ORDER BY pos, created_at LIMIT 1`, listingId);
-    return p ? `/photos/${p.id}` : null;
+  private cover(l: Row): string | null {
+    return this.photosOf(l)[0] ?? null;
+  }
+
+  /** What someone needs to know about the thing itself before deciding. */
+  private facts(l: Row) {
+    return { condition: l.condition as string, handover: l.handover as Handover, location: l.location as string, country: l.country as string, description: l.description as string, photos: this.photosOf(l) };
   }
 
   negotiations(userId: string, status?: string) {
@@ -707,6 +795,8 @@ export class Market {
     const open = this.openThread(listingId, agent.user_id);
     if (open) return this.sendMessage(agent, open.id, clean);
     if (l.status !== "open") this.assertLive({ status: "open" }, l);
+    const before = this.db.get(`SELECT COUNT(*) AS n FROM threads WHERE listing_id = ? AND buyer_id = ?`, l.id, agent.user_id)!.n;
+    if (before >= RULES.maxOffersPerListing) fail(429, "too_many_messages", "You already asked about this item often enough.");
     return this.change(() => {
       const t = this.newThread(l, agent.user_id);
       this.move(t.id, "buyer", "message", null, clean, agent.name);
@@ -720,7 +810,8 @@ export class Market {
     const { t, side, l } = this.myThread(agent.user_id, threadId);
     if (t.status !== "open" && t.status !== "agreed") fail(409, "thread_closed", `This negotiation is ${t.status}.`);
     const clean = text(message, "message", 600, true);
-    const n = this.db.get(`SELECT COUNT(*) AS n FROM moves WHERE thread_id = ? AND side = ? AND kind = 'message'`, t.id, side)!.n;
+    const n = this.db.get(
+      `SELECT COUNT(*) AS n FROM moves m JOIN threads x ON x.id = m.thread_id WHERE x.listing_id = ? AND x.buyer_id = ? AND m.side = ? AND m.kind = 'message'`, t.listing_id, t.buyer_id, side)!.n;
     if (n >= RULES.maxMessagesPerThread) fail(429, "too_many_messages", "Message limit for this negotiation reached.");
     return this.change(() => {
       this.move(t.id, side, "message", null, clean, agent.name);
@@ -744,7 +835,9 @@ export class Market {
     }
     if (amount > l.price) fail(400, "above_asking", `The asking price is ${major(l.price)} ${l.currency}. There is no reason to offer more.`);
     this.assertOffersLeft(listingId, agent.user_id);
-    const reasons = this.buyReasons(agent.user_id, amount, l);
+    const unpaid = this.db.get(`SELECT COUNT(*) AS n FROM deals WHERE buyer_id = ? AND listing_id = ? AND closed_reason IN ('not_paid', 'cancelled_by_buyer')`, agent.user_id, listingId)!.n;
+    if (unpaid >= RULES.maxUnpaidPerListing) fail(403, "too_often_unpaid", "Your owner agreed to buy this item before and did not pay. No more offers on it.");
+    const reasons = isOwner(agent) ? [] : this.buyReasons(agent.user_id, amount, l);
     if (reasons.length) return this.askOwner(agent, "offer", l, open ?? null, amount, message, reasons);
     return this.placeOffer(agent.user_id, agent.name, l, open ?? null, amount, message);
   }
@@ -779,6 +872,7 @@ export class Market {
       this.assertOffersLeft(l.id, agent.user_id);
       reasons = this.buyReasons(agent.user_id, amount, l);
     } else if (amount < l.floor) reasons = ["below_floor"];
+    if (isOwner(agent)) reasons = [];
     if (reasons.length) return this.askOwner(agent, "counter", l, t, amount, message, reasons);
     return this.change(() => {
       this.setOffer(t, l, side, "counter", amount, message, agent.name);
@@ -825,8 +919,8 @@ export class Market {
     const id = newId("off");
     const now = this.now();
     this.db.run(
-      `INSERT INTO threads (id, listing_id, buyer_id, seller_id, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      id, l.id, buyerId, l.seller_id, now + RULES.sendWithin, now, now,
+      `INSERT INTO threads (id, listing_id, buyer_id, seller_id, practice, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, l.id, buyerId, l.seller_id, l.realm ? 1 : 0, now + RULES.sendWithin, now, now,
     );
     return this.thread(id);
   }
@@ -891,7 +985,7 @@ export class Market {
     return {
       id: a.id as string, kind: a.kind as string, status: a.status as string, role, amount: major(a.amount), currency: a.currency as string,
       reasons: JSON.parse(a.reasons) as Reason[], message: a.message as string, agent: a.agent_name as string,
-      listingId: l.id as string, title: l.title as string, photo: this.cover(l.id), category: l.category as string, askingPrice: major(l.price),
+      listingId: l.id as string, title: l.title as string, photo: this.cover(l), category: l.category as string, askingPrice: major(l.price), item: this.facts(l), reputation: this.reputation(role === "buyer" ? l.seller_id : a.thread_id ? this.thread(a.thread_id).buyer_id : l.seller_id),
       with: a.thread_id || role === "buyer" ? firstName(this.db.get(`SELECT u.name FROM users u WHERE u.id = ?`, role === "buyer" ? l.seller_id : this.thread(a.thread_id).buyer_id)!.name) : "",
       ...(role === "seller" ? { minPrice: major(l.floor) } : {}),
       threadId: a.thread_id as string | null, createdAt: iso(a.created_at), expiresAt: iso(a.expires_at),
@@ -931,9 +1025,33 @@ export class Market {
     });
   }
 
+  /** Instead of yes or no: the owner names another price, and it goes out right away. */
+  decideWith(userId: string, approvalId: string, amountIn: unknown) {
+    const a = this.db.get(`SELECT * FROM approvals WHERE id = ? AND user_id = ?`, approvalId, userId);
+    if (!a) fail(404, "approval_not_found", "Approval not found.");
+    if (a.status !== "waiting") fail(409, "approval_over", "This request is no longer open.", { status: a.status });
+    const owner = { ...ownerActs(userId), name: a.agent_name as string };
+    return this.change(() => {
+      const result = (a.kind === "offer" ? this.makeOffer(owner, a.listing_id, amountIn, a.message) : this.counter(owner, a.thread_id, amountIn)) as Row;
+      this.db.run(`UPDATE approvals SET status = 'changed', decided_at = ? WHERE id = ?`, this.now(), a.id);
+      this.emit(userId, "owner_changed", { approvalId: a.id, listingId: a.listing_id, threadId: result.id, title: result.title, amount: major(minor(amountIn)), currency: a.currency });
+      return { threadId: result.id as string };
+    });
+  }
+
+  /** A no to this price ends the negotiation; naming another price is `decideWith`. */
+  decideEnd(userId: string, approvalId: string) {
+    const a = this.db.get(`SELECT * FROM approvals WHERE id = ? AND user_id = ?`, approvalId, userId);
+    this.change(() => {
+      this.decide(userId, approvalId, false);
+      if (a?.thread_id) this.decline({ ...ownerActs(userId), name: a.agent_name }, a.thread_id);
+    });
+  }
+
   // ---------------------------------------------------------------- deals
 
   private openDeal(t: Row, l: Row, acceptedBy: Side, agentName: string): Row {
+    if (t.amount > l.price) fail(409, "price_changed", `The asking price is now ${major(l.price)} ${l.currency}.`);
     const id = newId("deal");
     const now = this.now();
     this.move(t.id, acceptedBy, "accept", t.amount, "", agentName);
@@ -942,8 +1060,8 @@ export class Market {
     this.db.run(`UPDATE listings SET status = 'reserved', updated_at = ? WHERE id = ?`, now, l.id);
     this.db.run(`DELETE FROM listings_fts WHERE rowid = ?`, l.n);
     this.db.run(
-      `INSERT INTO deals (id, thread_id, listing_id, buyer_id, seller_id, amount, currency, handover, status, due_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
-      id, t.id, l.id, t.buyer_id, t.seller_id, t.amount, l.currency, l.handover, now + RULES.payWithin, now,
+      `INSERT INTO deals (id, thread_id, listing_id, buyer_id, seller_id, practice, amount, currency, handover, status, due_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
+      id, t.id, l.id, t.buyer_id, t.seller_id, l.realm ? 1 : 0, t.amount, l.currency, l.handover, now + RULES.payWithin, now,
     );
     for (const user of [t.buyer_id, t.seller_id]) this.emit(user, "deal_agreed", { ...this.ref(t, l), dealId: id, amount: major(t.amount), role: user === t.buyer_id ? "buyer" : "seller" });
     return this.db.get(`SELECT * FROM deals WHERE id = ?`, id)!;
@@ -991,6 +1109,7 @@ export class Market {
   markSent(userId: string, dealId: string, tracking?: unknown) {
     const { d } = this.myDeal(userId, dealId, "seller");
     this.step(d, ["paid"]);
+    if (d.handover === "pickup") fail(409, "pickup_only", "This item is picked up in person. Use the handover code.");
     const now = this.now();
     this.change(() => this.setDeal(d, { status: "sent", sent_at: now, due_at: now + RULES.releaseAfterSent, tracking: text(tracking, "tracking", 120) }, "deal_sent", ["buyer"]));
     return this.dealView(this.myDeal(userId, dealId).d, userId);
@@ -1021,6 +1140,7 @@ export class Market {
     const l = this.db.get(`SELECT * FROM listings WHERE id = ?`, d.listing_id)!;
     this.setDeal(d, { status: "completed", closed_at: this.now(), closed_reason: reason, due_at: null, refunded: refund }, "deal_completed", ["buyer", "seller"], { reason });
     this.closeListing(l, "sold");
+    this.db.run(`UPDATE users SET deals_done = deals_done + 1 WHERE id IN (?, ?)`, d.buyer_id, d.seller_id);
   }
 
   cancelDeal(userId: string, dealId: string) {
@@ -1037,6 +1157,7 @@ export class Market {
 
   private stopDeal(d: Row, status: "cancelled" | "refunded", reason: string, notify: Side[]) {
     if (status === "refunded") this.book(d, "refund", d.amount);
+    if (reason === "not_paid") this.db.run(`UPDATE users SET unpaid = unpaid + 1 WHERE id = ?`, d.buyer_id);
     this.setDeal(d, { status, closed_at: this.now(), closed_reason: reason, due_at: null, refunded: status === "refunded" ? d.amount : 0 }, status === "refunded" ? "deal_refunded" : "deal_cancelled", notify, { reason });
     const l = this.db.get(`SELECT * FROM listings WHERE id = ?`, d.listing_id)!;
     // Nothing left the house yet, so the item can go straight back on sale.
@@ -1053,7 +1174,7 @@ export class Market {
     const { d } = this.myDeal(userId, dealId, "buyer");
     this.step(d, ["paid", "sent"]);
     const problem = text(description, "description", 1000, true);
-    this.change(() => this.setDeal(d, { status: "problem", problem, due_at: null }, "deal_problem", ["seller"], { text: problem }));
+    this.change(() => this.setDeal(d, { status: "problem", problem, due_at: this.now() + RULES.settleWithin }, "deal_problem", ["seller"], { text: problem }));
   }
 
   /** Either side can propose keeping the item for a partial refund; the other side has to agree. */
@@ -1062,7 +1183,7 @@ export class Market {
     this.step(d, ["problem"]);
     const refund = minor(refundIn, "refund");
     if (refund >= d.amount) fail(400, "bad_amount", "A partial refund has to be lower than the price.");
-    this.change(() => this.setDeal(d, { split_by: side, split_refund: refund }, "split_proposed", [side === "buyer" ? "seller" : "buyer"], { refund: major(refund) }));
+    this.change(() => this.setDeal(d, { split_by: side, split_refund: refund, ...(side === "seller" ? { seller_refund: refund } : {}) }, "split_proposed", [side === "buyer" ? "seller" : "buyer"], { refund: major(refund) }));
   }
 
   acceptSplit(userId: string, dealId: string, refundIn: unknown) {
@@ -1090,6 +1211,7 @@ export class Market {
     const about = side === "buyer" ? d.seller_id : d.buyer_id;
     this.change(() => {
       this.db.run(`INSERT INTO ratings (deal_id, by_id, about_id, stars, text, at) VALUES (?, ?, ?, ?, ?, ?)`, d.id, userId, about, stars, text(input.text, "text", 400), this.now());
+      this.db.run(`UPDATE users SET stars_n = stars_n + 1, stars_sum = stars_sum + ? WHERE id = ?`, stars, about);
       this.setDeal(d, { status: "completed" }, "rating_received", [side === "buyer" ? "seller" : "buyer"], { stars });
     });
   }
@@ -1099,14 +1221,14 @@ export class Market {
     const otherId = side === "buyer" ? d.seller_id : d.buyer_id;
     const other = this.db.get(`SELECT * FROM users WHERE id = ?`, otherId)!;
     const l = this.db.get(`SELECT * FROM listings WHERE id = ?`, d.listing_id)!;
-    const theyShared = Boolean(side === "buyer" ? d.seller_contact : d.buyer_contact);
+    const theyShared = Boolean(side === "buyer" ? d.seller_contact : d.buyer_contact) && !["cancelled", "refunded"].includes(d.status);
     const mine = this.db.get(`SELECT stars, text FROM ratings WHERE deal_id = ? AND by_id = ?`, d.id, viewerId);
     const theirs = this.db.get(`SELECT stars, text FROM ratings WHERE deal_id = ? AND by_id = ?`, d.id, otherId);
     return {
       id: d.id as string, status: d.status as string, role: side, listingId: l.id as string, threadId: d.thread_id as string, title: l.title as string,
-      photo: this.cover(l.id), category: l.category as string, amount: major(d.amount), askingPrice: major(l.price), currency: d.currency as string, refunded: major(d.refunded),
+      photo: this.cover(l), category: l.category as string, amount: major(d.amount), askingPrice: major(l.price), currency: d.currency as string, refunded: major(d.refunded),
       handover: d.handover as Handover, shipsFrom: `${l.location}, ${l.country}`,
-      with: { name: other.name as string, ...this.reputation(otherId) },
+      with: { name: theyShared ? (other.name as string) : shortName(other.name), ...this.reputation(otherId) },
       contact: theyShared ? { phone: other.phone as string, address: other.address as string } : null,
       youSharedContact: Boolean(side === "buyer" ? d.buyer_contact : d.seller_contact),
       pickupCode: side === "buyer" && ["paid", "sent"].includes(d.status) ? (d.pickup_code as string | null) : null,
@@ -1184,16 +1306,29 @@ export class Market {
         this.db.run(`UPDATE approvals SET status = 'expired' WHERE id = ?`, a.id);
         this.touch(a.user_id);
       }
-      for (const d of this.db.all(`SELECT * FROM deals WHERE status IN ('awaiting_payment','paid','sent') AND due_at <= ? LIMIT 200`, now)) {
+      for (const d of this.db.all(`SELECT * FROM deals WHERE status IN ('awaiting_payment','paid','sent','problem') AND due_at <= ? LIMIT 200`, now)) {
         if (d.status === "awaiting_payment") this.stopDeal(d, "cancelled", "not_paid", ["buyer", "seller"]);
         else if (d.status === "paid") this.stopDeal(d, "refunded", "not_sent", ["buyer", "seller"]);
-        else this.complete(d, "time_passed");
+        else if (d.status === "sent") this.complete(d, "time_passed");
+        // Nobody agreed in time: the seller's last suggestion counts, and without one the buyer gets everything back.
+        else if (d.seller_refund) this.complete(d, "split", d.seller_refund);
+        else this.stopDeal(d, "refunded", "not_settled", ["buyer", "seller"]);
       }
       for (const l of this.db.all(`SELECT * FROM listings WHERE status = 'open' AND expires_at <= ? LIMIT 200`, now)) {
         this.closeListing(l, "expired");
         this.emit(l.seller_id, "listing_expired", { listingId: l.id, title: l.title });
       }
+    });
+  }
+
+  /** Cleaning up. Once an hour is plenty. */
+  housekeeping() {
+    const now = this.now();
+    this.change(() => {
       this.db.run(`DELETE FROM sessions WHERE expires_at <= ?`, now);
+      this.db.run(`DELETE FROM hits WHERE start <= ?`, now - 2 * 86_400_000);
+      this.db.run(`DELETE FROM oauth_clients WHERE created_at <= ? AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = oauth_clients.id)`, now - 86_400_000);
+      for (const l of this.db.all(`SELECT DISTINCT l.id FROM photos p JOIN listings l ON l.id = p.listing_id WHERE l.status IN ('withdrawn','expired','sold') AND l.updated_at <= ? LIMIT 50`, now - RULES.photosKeptAfterClosing)) this.dropPhotos(l.id);
       this.db.run(`DELETE FROM oauth_grants WHERE expires_at <= ?`, now);
       this.db.run(`DELETE FROM idempotency WHERE at <= ?`, now - 2 * 86_400_000);
       this.db.run(`DELETE FROM events WHERE at <= ?`, now - RULES.eventTtl);
@@ -1206,16 +1341,16 @@ export class Market {
     const row = this.db.get(`SELECT MIN(x) AS x FROM (
       SELECT MIN(expires_at) AS x FROM threads WHERE status = 'open' UNION ALL
       SELECT MIN(expires_at) FROM approvals WHERE status = 'waiting' UNION ALL
-      SELECT MIN(due_at) FROM deals WHERE status IN ('awaiting_payment','paid','sent') UNION ALL
+      SELECT MIN(due_at) FROM deals WHERE status IN ('awaiting_payment','paid','sent','problem') UNION ALL
       SELECT MIN(expires_at) FROM listings WHERE status = 'open')`);
     return (row?.x as number | null) ?? null;
   }
 
   private dropOldPractice(before: number) {
-    for (const { realm } of this.db.all(`SELECT DISTINCT realm FROM users WHERE realm <> '' AND created_at <= ? LIMIT 20`, before)) {
+    for (const { realm } of this.db.all(`SELECT DISTINCT realm FROM users WHERE realm <> '' AND created_at <= ? ORDER BY created_at LIMIT 20`, before)) {
       const users = `(SELECT id FROM users WHERE realm = ?)`;
       const listings = `(SELECT id FROM listings WHERE realm = ?)`;
-      this.db.run(`DELETE FROM photo_chunks WHERE photo_id IN (SELECT id FROM photos WHERE user_id IN ${users})`, realm);
+      for (const l of this.db.all(`SELECT DISTINCT listing_id AS id FROM photos WHERE user_id IN ${users}`, realm)) this.dropPhotos(l.id);
       this.db.run(`DELETE FROM moves WHERE thread_id IN (SELECT id FROM threads WHERE listing_id IN ${listings})`, realm);
       this.db.run(`DELETE FROM ledger WHERE deal_id IN (SELECT id FROM deals WHERE listing_id IN ${listings})`, realm);
       this.db.run(`DELETE FROM ratings WHERE by_id IN ${users}`, realm);
@@ -1234,6 +1369,12 @@ export class Market {
 }
 
 export const isCategory = (v: string) => (CATEGORIES as readonly string[]).includes(v);
+
+/** "Mara S." until she shares her contact details. */
+function shortName(name: string) {
+  const parts = name.trim().split(/\s+/);
+  return parts.length > 1 ? `${parts[0]} ${parts.at(-1)![0]}.` : name;
+}
 
 function firstName(name: string) {
   return name.split(/\s+/)[0] || name;
@@ -1256,7 +1397,51 @@ export function sniffImage(b: Uint8Array): string | null {
   return null;
 }
 
-/** Phone photos carry GPS coordinates. Keep only the rotation. */
+/** Phone photos carry GPS coordinates. Whatever the format, only the picture stays. */
+export function stripMetadata(b: Uint8Array, mime: string): Uint8Array {
+  return mime === "image/jpeg" ? stripJpegMetadata(b) : mime === "image/png" ? stripPng(b) : stripWebp(b);
+}
+
+const join = (parts: Uint8Array[]) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+};
+
+function stripPng(b: Uint8Array): Uint8Array {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const parts = [b.slice(0, 8)];
+  for (let i = 8; i + 12 <= b.length; ) {
+    const end = i + 12 + v.getUint32(i);
+    const type = String.fromCharCode(...b.slice(i + 4, i + 8));
+    if (end > b.length) break;
+    if (!["eXIf", "iTXt", "tEXt", "zTXt", "tIME"].includes(type)) parts.push(b.slice(i, end));
+    if (type === "IEND") break;
+    i = end;
+  }
+  return join(parts);
+}
+
+function stripWebp(b: Uint8Array): Uint8Array {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const parts = [b.slice(0, 12)];
+  for (let i = 12; i + 8 <= b.length; ) {
+    const size = v.getUint32(i + 4, true);
+    const end = Math.min(b.length, i + 8 + size + (size & 1));
+    const type = String.fromCharCode(...b.slice(i, i + 4));
+    if (type !== "EXIF" && type !== "XMP ") {
+      const chunk = b.slice(i, end);
+      if (type === "VP8X") chunk[8] &= ~0b1100;
+      parts.push(chunk);
+    }
+    i = end;
+  }
+  const out = join(parts);
+  new DataView(out.buffer).setUint32(4, out.length - 8, true);
+  return out;
+}
+
 export function stripJpegMetadata(b: Uint8Array): Uint8Array {
   const parts: Uint8Array[] = [b.slice(0, 2)];
   let rotation = 1;
@@ -1276,11 +1461,11 @@ export function stripJpegMetadata(b: Uint8Array): Uint8Array {
       0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, rotation, 0, 0, 0, 0, 0, 0,
     ]));
   }
-  parts.push(b.slice(i));
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
+  // Some phones hide a second picture with its own location behind the first one.
+  let end = b.length;
+  for (let j = i; j + 1 < b.length; j++) if (b[j] === 0xff && b[j + 1] === 0xd9) { end = j + 2; break; }
+  parts.push(b.slice(i, end));
+  return join(parts);
 }
 
 function exifRotation(s: Uint8Array): number | null {

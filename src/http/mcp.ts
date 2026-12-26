@@ -4,7 +4,7 @@ import type { Agent, Market } from "../engine/market.ts";
 import { json } from "./util.ts";
 
 const MODERN = "2026-07-28";
-const LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const LEGACY = ["2025-11-25", "2025-06-18"];
 const META = "io.modelcontextprotocol/";
 export const SERVER_INFO = { name: "feilsch", title: "Feilsch", version: "1.0.0" };
 

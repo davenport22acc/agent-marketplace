@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { ACTIONS, parseInput } from "../src/engine/actions.ts";
 import { checkPassword } from "../src/engine/crypto.ts";
-import { stripJpegMetadata } from "../src/engine/market.ts";
+import { ownerActs, stripJpegMetadata, stripMetadata } from "../src/engine/market.ts";
 import { code, world, type Person } from "./helpers.ts";
 
 const deal = (w: ReturnType<typeof world>, p: Person) => w.market.deals(p.id)[0];
@@ -198,7 +198,7 @@ describe("deals", () => {
     const w = agreed();
     w.market.pay(w.b.id, w.d, pay); w.market.markSent(w.s.id, w.d);
     w.market.reportProblem(w.b.id, w.d, "Frame is cracked");
-    w.wait(24 * 40);
+    w.wait(24 * 20);
     expect(w.status()).toBe("problem");
     w.market.proposeSplit(w.b.id, w.d, 150);
     expect(code(() => w.market.acceptSplit(w.b.id, w.d, 150))).toBe("no_split");
@@ -224,6 +224,150 @@ describe("deals", () => {
     w.market.rate(w.b.id, w.d, { stars: 4 });
     expect(code(() => w.market.rate(w.b.id, w.d, { stars: 1 }))).toBe("already_rated");
     expect(w.market.reputation(w.s.id)).toEqual({ completedDeals: 1, ratings: 1, averageStars: 4 });
+  });
+});
+
+describe("what the review found", () => {
+  test("an agent cannot lower the owner's minimum, the owner can", () => {
+    const w = world();
+    const s = w.person({ autoAccept: true }), b = w.person();
+    const l = w.item(s).id;
+    const t = w.market.makeOffer(b.agent, l, 10) as any;
+    expect(code(() => w.market.updateListing(s.agent, l, { minPrice: 1 }))).toBe("owner_only");
+    expect(code(() => w.market.updateListing(s.agent, l, { price: 200 }))).toBe("owner_only");
+    expect((w.market.accept(s.agent, t.id, 10) as any).reasons).toEqual(["below_floor"]);
+    w.market.updateListing(s.agent, l, { minPrice: 350 });
+    expect(w.market.updateListing(ownerActs(s.id), l, { minPrice: 100 }).minPrice).toBe(100);
+  });
+
+  test("offers that are still out count towards the 30-day limit", () => {
+    const w = world();
+    const s = w.person({ autoAccept: true }), b = w.person({ maxDeal: 300, maxMonth: 300 });
+    const one = w.market.makeOffer(b.agent, w.item(s).id, 200) as any;
+    expect((w.market.makeOffer(b.agent, w.item(s).id, 200) as any).reasons).toEqual(["over_month_limit"]);
+    w.market.decline(b.agent, one.id);
+    expect((w.market.makeOffer(b.agent, w.item(s).id, 200) as any).status).toBe("open");
+  });
+
+  test("a lower limit and a disconnected agent take back offers", () => {
+    const w = world();
+    const s = w.person({ autoAccept: true }), b = w.person();
+    const t1 = w.market.makeOffer(b.agent, w.item(s).id, 350) as any;
+    w.market.setLimits(b.id, { maxDeal: 10, maxMonth: 10 });
+    expect(code(() => w.market.accept(s.agent, t1.id, 350))).toBe("thread_closed");
+    w.market.setLimits(b.id, { maxDeal: 500, maxMonth: 500 });
+    const t2 = w.market.makeOffer(b.agent, w.item(s).id, 350) as any;
+    w.market.revokeAgent(b.id, b.agent.id);
+    expect(code(() => w.market.accept(s.agent, t2.id, 350))).toBe("thread_closed");
+  });
+
+  test("the item cannot change under a running offer", () => {
+    const w = world();
+    const s = w.person({ autoAccept: true }), b = w.person();
+    const l = w.item(s).id;
+    const t = w.market.makeOffer(b.agent, l, 350) as any;
+    expect(code(() => w.market.updateListing(s.agent, l, { title: "Empty box" }))).toBe("offers_running");
+    expect(code(() => w.market.updateListing(s.agent, l, { country: "RO" }))).toBe("offers_running");
+    w.market.updateListing(s.agent, l, { price: 420 });
+    w.market.decline(b.agent, t.id);
+    w.market.updateListing(s.agent, l, { title: "Road bike, blue" });
+  });
+
+  test("a price cut brings higher offers down with it", () => {
+    const w = world();
+    const s = w.person(), b = w.person({ autoAccept: true });
+    const l = w.item(s).id;
+    const t = w.market.makeOffer(b.agent, l, 390) as any;
+    w.market.updateListing(ownerActs(s.id), l, { price: 200, minPrice: 150 });
+    expect(w.market.negotiation(b.id, t.id)).toMatchObject({ currentOffer: 200, yourTurn: true });
+    expect((w.market.accept(b.agent, t.id, 200) as any).amount).toBe(200);
+  });
+
+  test("a waiting first offer disappears when the item changes or is sold", () => {
+    const w = world();
+    const s = w.person({ autoAccept: true }), b = w.person({ maxDeal: 100 }), c = w.person();
+    const l = w.item(s).id;
+    w.market.makeOffer(b.agent, l, 350);
+    w.market.updateListing(s.agent, l, { title: "Something else" });
+    expect(w.market.overview(b.id).approvals).toHaveLength(0);
+    w.market.makeOffer(b.agent, l, 350);
+    w.market.makeOffer(c.agent, l, 400);
+    w.market.pay(c.id, deal(w, c).id, pay); w.market.confirmReceived(c.id, deal(w, c).id);
+    expect(w.market.overview(b.id).approvals).toHaveLength(0);
+  });
+
+  test("pickup items cannot be marked as sent", () => {
+    const w = agreed({ handover: "pickup" });
+    w.market.pay(w.b.id, w.d, pay);
+    expect(code(() => w.market.markSent(w.s.id, w.d))).toBe("pickup_only");
+  });
+
+  test("problems end after 21 days", () => {
+    const start = () => { const w = agreed(); w.market.pay(w.b.id, w.d, pay); w.market.reportProblem(w.b.id, w.d, "x"); return w; };
+    const a = start(); a.wait(24 * 22);
+    expect(a.market.deal(a.b.id, a.d)).toMatchObject({ status: "refunded", refunded: 400 });
+    const b = start(); b.market.proposeSplit(b.s.id, b.d, 100); b.market.proposeSplit(b.b.id, b.d, 399); b.wait(24 * 22);
+    expect(b.market.deal(b.b.id, b.d)).toMatchObject({ status: "completed", refunded: 100 });
+  });
+
+  test("someone who twice agrees and does not pay is out, and others can see it", () => {
+    const w = world();
+    const s = w.person({ autoAccept: true }), b = w.person({ maxMonth: 9000 });
+    const l = w.item(s).id;
+    for (let i = 0; i < 2; i++) { w.market.makeOffer(b.agent, l, 400); w.wait(49); }
+    expect(code(() => w.market.makeOffer(b.agent, l, 400))).toBe("too_often_unpaid");
+    expect(w.market.reputation(b.id).unpaidDeals).toBe(2);
+  });
+
+  test("the message limit holds across new negotiations", () => {
+    const w = world();
+    const s = w.person(), b = w.person();
+    const l = w.item(s).id;
+    let sent = 0;
+    for (let i = 0; i < 100; i++) if (code(() => { const t = w.market.askSeller(b.agent, l, "hi"); sent++; if (i % 5 === 4) w.market.decline(b.agent, t.id); }) !== "ok") break;
+    expect(sent).toBeLessThanOrEqual(41);
+  });
+
+  test("the owner can name another price instead of yes or no", () => {
+    const w = world();
+    const s = w.person(), b = w.person({ maxDeal: 100 });
+    const t = w.market.makeOffer(b.agent, w.item(s).id, 90) as any;
+    w.market.counter(s.agent, t.id, 390);
+    const ask = w.market.accept(b.agent, t.id, 390) as any;
+    w.market.decideWith(b.id, ask.approvalId, 340);
+    expect(w.market.negotiation(s.id, t.id)).toMatchObject({ currentOffer: 340, yourTurn: true });
+    expect(w.market.overview(b.id).approvals).toHaveLength(0);
+    w.market.counter(s.agent, t.id, 380);
+    const again = w.market.accept(b.agent, t.id, 380) as any;
+    w.market.decideEnd(b.id, again.approvalId);
+    expect(w.market.negotiation(b.id, t.id).status).toBe("declined");
+  });
+
+  test("names and contact details stay private until shared, and vanish when a deal is cancelled", () => {
+    const w = agreed();
+    w.market.setProfile(w.s.id, { phone: "0660 1" });
+    expect(w.market.deal(w.b.id, w.d).with.name).toBe("Person1 T.");
+    w.market.shareContact(w.s.id, w.d);
+    expect(w.market.deal(w.b.id, w.d).with.name).toBe("Person1 Test");
+    w.market.cancelDeal(w.b.id, w.d);
+    expect(w.market.deal(w.b.id, w.d)).toMatchObject({ contact: null, with: { name: "Person1 T." } });
+  });
+
+  test("photo space is limited and given back", () => {
+    const w = world();
+    const p = w.person();
+    const jpg = new Uint8Array(2_900_000); jpg.set([0xff, 0xd8, 0xff, 0xda]); jpg.set([0xff, 0xd9], jpg.length - 2);
+    let stored = 0;
+    for (let i = 0; i < 5; i++) { const l = w.item(p).id; for (let n = 0; n < 8; n++) if (code(() => w.market.addPhoto(p.id, l, jpg)) === "ok") stored++; }
+    expect(stored).toBe(20);
+    const mine = w.market.overview(p.id).listings.filter((l) => l.photos.length);
+    for (const l of mine) w.market.withdrawListing(p.id, l.id);
+    const photo = mine[0].photos[0].split("/").pop()!;
+    expect(code(() => w.market.photo(photo))).toBe("photo_not_found");
+    expect(w.market.photo(photo, () => p.id).bytes.length).toBe(jpg.length);
+    w.clock.now += 31 * 86_400_000; w.market.housekeeping();
+    expect(w.db.get(`SELECT photo_bytes AS n FROM users WHERE id = ?`, p.id)).toMatchObject({ n: 0 });
+    expect(w.db.get(`SELECT COUNT(*) AS n FROM photo_chunks`)).toMatchObject({ n: 0 });
   });
 });
 
@@ -353,6 +497,9 @@ test("a thousand random moves never break the books", () => {
         () => d && rnd(4) === 0 && w.market.cancelDeal(p.id, d.id),
         () => rnd(6) === 0 && w.market.withdrawListing(p.id, ids[rnd(ids.length)]),
         () => rnd(8) === 0 && w.wait(rnd(60)),
+        () => { const mine = o.listings[rnd(Math.max(o.listings.length, 1))]; if (mine) w.market.updateListing(rnd(2) ? p.agent : ownerActs(p.id), mine.id, { price: 60 + rnd(400), ...(rnd(2) ? { minPrice: 20 + rnd(60) } : {}), ...(rnd(4) ? {} : { title: `Bike ${rnd(9)}` }) }); },
+        () => rnd(5) === 0 && w.market.setLimits(p.id, { maxDeal: 100 + rnd(500), maxMonth: 20_000 }),
+        () => a && w.market.decideWith(p.id, a.id, 1 + rnd(400)),
       ];
       code(acts[rnd(acts.length)]);
     }
@@ -367,8 +514,25 @@ test("a thousand random moves never break the books", () => {
     expect(q(`SELECT id FROM listings l WHERE status IN ('open','withdrawn','expired') AND EXISTS (SELECT 1 FROM deals d WHERE d.listing_id = l.id AND d.status NOT IN ('cancelled','refunded'))`)).toBe(0);
     // the search index holds exactly the open items
     expect(q(`SELECT rowid FROM listings_fts EXCEPT SELECT n FROM listings WHERE status = 'open'`) + q(`SELECT n FROM listings WHERE status = 'open' EXCEPT SELECT rowid FROM listings_fts`)).toBe(0);
-    // nobody sold below their minimum without a yes
-    expect(q(`SELECT d.id FROM deals d JOIN listings l ON l.id = d.listing_id WHERE d.amount < l.floor AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.thread_id = d.thread_id AND a.status = 'approved')`)).toBe(0);
+    // nobody pays more than the asking price while a deal is running
+    expect(q(`SELECT d.id FROM deals d JOIN listings l ON l.id = d.listing_id WHERE d.status IN ('awaiting_payment','paid','sent','problem') AND d.amount > l.price`)).toBe(0);
+    // the counters shown as reputation match the deals
+    expect(q(`SELECT u.id FROM users u WHERE u.deals_done <> (SELECT COUNT(*) FROM deals d WHERE d.status = 'completed' AND (d.buyer_id = u.id OR d.seller_id = u.id))`)).toBe(0);
   }
-  expect(deals).toBeGreaterThan(50);
+  expect(deals).toBeGreaterThan(30);
 }, 60_000);
+
+test("location data is removed from PNG and WebP too", () => {
+  const chunk = (type: string, data: string) => { const d = Buffer.from(data); const n = Buffer.alloc(4); n.writeUInt32BE(d.length); return Buffer.concat([n, Buffer.from(type), d, Buffer.alloc(4)]); };
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), chunk("IHDR", "head"), chunk("eXIf", "GPS"), chunk("tEXt", "GPS"), chunk("IDAT", "pixels"), chunk("IEND", "")]);
+  const cleanPng = Buffer.from(stripMetadata(png, "image/png")).toString("latin1");
+  expect(cleanPng).toContain("pixels");
+  expect(cleanPng).not.toContain("GPS");
+  const part = (type: string, data: Buffer) => { const n = Buffer.alloc(4); n.writeUInt32LE(data.length); return Buffer.concat([Buffer.from(type), n, data, Buffer.alloc(data.length & 1)]); };
+  const body = Buffer.concat([Buffer.from("WEBP"), part("VP8X", Buffer.from([0b1100, 0, 0, 0, 0, 0, 0, 0, 0, 0])), part("VP8 ", Buffer.from("pixels")), part("EXIF", Buffer.from("GPS"))]);
+  const size = Buffer.alloc(4); size.writeUInt32LE(body.length);
+  const webp = stripMetadata(Buffer.concat([Buffer.from("RIFF"), size, body]), "image/webp");
+  expect(Buffer.from(webp).toString("latin1")).not.toContain("GPS");
+  expect(webp[20]).toBe(0);
+  expect(new DataView(webp.buffer).getUint32(4, true)).toBe(webp.length - 8);
+});

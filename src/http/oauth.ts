@@ -75,7 +75,7 @@ export class OAuth {
     if (!/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge ?? "") || p.code_challenge_method !== "S256") fail(400, "oauth_request", "PKCE with S256 is required.");
     if (p.resource && ![`${origin}/mcp`, origin, `${origin}/`].includes(p.resource)) fail(400, "oauth_request", "This request is meant for a different server.");
     const host = new URL(redirect);
-    return { clientName: client.name, returnsTo: host.host, thisComputer: isLoopback(host) };
+    return { clientName: client.name, returnsTo: host.host || host.protocol.replace(":", ""), thisComputer: isLoopback(host) };
   }
 
   async approve(userId: string, p: AuthorizeParams, origin: string) {
@@ -105,8 +105,8 @@ export class OAuth {
       if (!safeEqual(sha256url(form.get("code_verifier") ?? ""), g.challenge)) return bad("invalid_grant", "The code verifier does not match.");
       const name = db.get(`SELECT name FROM oauth_clients WHERE id = ?`, g.client_id)?.name ?? "Agent";
       let agentId: string;
-      const known = db.get(`SELECT id FROM agents WHERE user_id = ? AND name = ? AND kind = 'oauth' AND revoked_at IS NULL`, g.user_id, name);
-      try { agentId = known?.id ?? this.market.connectAgent(g.user_id, name, "oauth").id; }
+      const known = db.get(`SELECT id FROM agents WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL`, g.user_id, g.client_id);
+      try { agentId = known?.id ?? this.market.connectAgent(g.user_id, name, "oauth", g.client_id).id; }
       catch (error) { if (error instanceof MarketError) return bad("invalid_grant", error.message); throw error; }
       return this.issue(g.client_id, g.user_id, agentId);
     }
@@ -142,12 +142,15 @@ export class OAuth {
 const cleanName = (v: unknown) => String(v ?? "").replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>]/g, "").trim().slice(0, 40);
 const isLoopback = (u: URL) => u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
 
+/** Editors that open themselves again after sign-in. */
+const APP_SCHEMES = ["cursor:", "vscode:", "vscode-insiders:", "windsurf:"];
+
 function redirectList(value: unknown): string[] | null {
-  if (!Array.isArray(value) || !value.length || value.length > 10) return null;
+  if (!Array.isArray(value) || !value.length || value.length > 5) return null;
   for (const v of value) {
     try {
       const u = new URL(String(v));
-      if (u.hash || u.username || String(v).length > 1000 || !(u.protocol === "https:" || isLoopback(u))) return null;
+      if (u.hash || u.username || String(v).length > 500 || !(u.protocol === "https:" || isLoopback(u) || APP_SCHEMES.includes(u.protocol))) return null;
     } catch { return null; }
   }
   return value.map(String);
@@ -172,8 +175,17 @@ function withParams(uri: string, params: Record<string, string | undefined>) {
 async function fetchClientDocument(url: string): Promise<Record<string, any>> {
   try {
     const response = await fetch(url, { redirect: "manual", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5000) });
-    const text = response.ok ? await response.text() : "";
-    if (text && text.length < 20_000) return JSON.parse(text);
+    if (response.ok && response.body) {
+      const reader = response.body.getReader();
+      const parts: Uint8Array[] = [];
+      let size = 0;
+      for (let r = await reader.read(); !r.done; r = await reader.read()) {
+        size += r.value.length;
+        if (size > 20_000) { await reader.cancel(); break; }
+        parts.push(r.value);
+      }
+      if (size && size <= 20_000) return JSON.parse(new TextDecoder().decode(Buffer.concat(parts)));
+    }
   } catch { /* reported below */ }
   return fail(400, "oauth_client", "This app's description could not be loaded. Try again.");
 }

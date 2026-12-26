@@ -24,14 +24,14 @@ export class Push {
   publicKey = async () => (await this.load()).publicKey;
 
   async wake(userId: string, contact: string) {
-    const subs = this.db.all<{ endpoint: string }>(`SELECT endpoint FROM push_subs WHERE user_id = ? LIMIT 10`, userId);
+    const subs = this.db.all<{ endpoint: string }>(`SELECT endpoint FROM push_subs WHERE user_id = ? ORDER BY at DESC LIMIT 5`, userId);
     if (!subs.length) return;
     const { publicKey, sign } = await this.load();
     await Promise.all(subs.map(async ({ endpoint }) => {
       const claims = { aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: contact };
       const head = `${b64(Buffer.from(JSON.stringify({ typ: "JWT", alg: "ES256" })))}.${b64(Buffer.from(JSON.stringify(claims)))}`;
       const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, sign, new TextEncoder().encode(head));
-      const response = await fetch(endpoint, { method: "POST", headers: { TTL: "86400", Urgency: "high", Authorization: `vapid t=${head}.${b64(signature)}, k=${publicKey}` } }).catch(() => null);
+      const response = await fetch(endpoint, { method: "POST", signal: AbortSignal.timeout(8000), headers: { TTL: "86400", Urgency: "high", Authorization: `vapid t=${head}.${b64(signature)}, k=${publicKey}` } }).catch(() => null);
       if (response && (response.status === 404 || response.status === 410)) this.db.run(`DELETE FROM push_subs WHERE endpoint = ?`, endpoint);
     }));
   }

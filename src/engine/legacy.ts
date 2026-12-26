@@ -1,5 +1,5 @@
-import { RULES, normalCategory, normalCondition } from "./catalog.ts";
-import { sha256 } from "./crypto.ts";
+import { CURRENCIES, RULES, normalCategory, normalCondition } from "./catalog.ts";
+import { pickupCode, sha256 } from "./crypto.ts";
 import type { Db } from "./db.ts";
 import type { Market } from "./market.ts";
 
@@ -7,6 +7,10 @@ type Row = Record<string, any>;
 const ms = (value: unknown, fallback: number) => {
   const t = Date.parse(String(value ?? ""));
   return Number.isFinite(t) ? t : fallback;
+};
+const currency = (value: unknown) => {
+  const v = String(value ?? "EUR").trim().toUpperCase();
+  return (CURRENCIES as readonly string[]).includes(v) ? v : ({ "£": "GBP", $: "USD", CHF: "CHF" }[v] ?? "EUR");
 };
 const cents = (value: unknown) => Math.round(Number(value) * 100) || 0;
 
@@ -41,12 +45,14 @@ export function importLegacy(db: Db, market: Market, state: Row, readPhoto: (id:
   }
 
   const live = new Map<string, Row>();
-  const deals = (state.deals ?? []).filter((d: Row) => {
-    // The old version could sell one item twice. The first deal wins.
-    if (live.has(d.listingId)) return false;
-    live.set(d.listingId, d);
-    return true;
-  });
+  const weight = (d: Row) => (d.status === "completed" ? 2 : d.status === "held" ? 1 : 0);
+  const dropped: string[] = [];
+  // The old version could sell one item twice. A finished or paid deal wins over an unpaid one, then the older one.
+  for (const d of state.deals ?? []) {
+    const other = live.get(d.listingId);
+    if (!other || weight(d) > weight(other)) live.set(d.listingId, d);
+  }
+  const deals = (state.deals ?? []).filter((d: Row) => live.get(d.listingId) === d || (dropped.push(d.id), false));
   const listings = new Set<string>();
   for (const l of state.listings ?? []) {
     if (!known.has(l.sellerId) || !(cents(l.price) > 0)) continue;
@@ -57,7 +63,7 @@ export function importLegacy(db: Db, market: Market, state: Row, readPhoto: (id:
       `INSERT INTO listings (id, seller_id, agent_name, title, category, condition, price, floor, currency, location, country, handover, ships_to, description, status, created_at, updated_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       l.id, l.sellerId, names.get(l.agentId) ?? "agent", String(l.title).slice(0, 120), normalCategory(String(l.category)), normalCondition(String(l.condition)), cents(l.price),
-      Math.min(cents(l.minPrice) || cents(l.price), cents(l.price)), l.currency ?? "EUR", l.location ?? "", /^[A-Z]{2}$/.test(l.country) ? l.country : "AT",
+      Math.min(cents(l.minPrice) || cents(l.price), cents(l.price)), currency(l.currency), l.location ?? "", /^[A-Z]{2}$/.test(l.country) ? l.country : "AT",
       l.handover ?? "pickup", JSON.stringify(l.shipsTo ?? []), String(l.description ?? "").slice(0, 4000), status, created, created, now + RULES.listingTtl);
     const row = db.get<{ n: number }>(`SELECT n FROM listings WHERE id = ?`, l.id)!;
     if (status === "open") db.run(`INSERT INTO listings_fts (rowid, title, description, category) VALUES (?, ?, ?, ?)`, row.n, String(l.title), String(l.description ?? ""), normalCategory(String(l.category)));
@@ -106,15 +112,17 @@ export function importLegacy(db: Db, market: Market, state: Row, readPhoto: (id:
     const status = d.status === "held" ? "paid" : d.status === "completed" ? "completed" : "awaiting_payment";
     const paid = d.paidAt ? ms(d.paidAt, now) : null;
     db.run(
-      `INSERT INTO deals (id, thread_id, listing_id, buyer_id, seller_id, amount, currency, handover, status, due_at, paid_at, buyer_contact, seller_contact, closed_reason, closed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      d.id, d.threadId, d.listingId, d.buyerId, d.sellerId, cents(d.amount), d.currency, d.handover ?? "pickup", status,
-      status === "awaiting_payment" ? now + RULES.payWithin : status === "paid" ? now + RULES.sendWithin : null, paid,
+      `INSERT INTO deals (id, thread_id, listing_id, buyer_id, seller_id, amount, currency, handover, status, due_at, paid_at, pickup_code, buyer_contact, seller_contact, closed_reason, closed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      d.id, d.threadId, d.listingId, d.buyerId, d.sellerId, cents(d.amount), currency(d.currency), d.handover ?? "pickup", status,
+      status === "awaiting_payment" ? now + RULES.payWithin : status === "paid" ? now + 2 * RULES.sendWithin : null, paid,
+      status === "paid" && d.handover !== "shipping" ? pickupCode() : null,
       d.buyerApprovedContact ? 1 : 0, d.sellerApprovedContact ? 1 : 0, status === "completed" ? "received" : null, d.handoverAt ? ms(d.handoverAt, now) : null, ms(d.createdAt, now));
-    if (paid) db.run(`INSERT INTO ledger (deal_id, kind, amount, currency, at) VALUES (?, 'hold', ?, ?, ?)`, d.id, cents(d.amount), d.currency, paid);
-    if (status === "completed") db.run(`INSERT INTO ledger (deal_id, kind, amount, currency, at) VALUES (?, 'release', ?, ?, ?)`, d.id, cents(d.amount), d.currency, now);
+    if (paid) db.run(`INSERT INTO ledger (deal_id, kind, amount, currency, at) VALUES (?, 'hold', ?, ?, ?)`, d.id, cents(d.amount), currency(d.currency), paid);
+    if (status === "completed") db.run(`INSERT INTO ledger (deal_id, kind, amount, currency, at) VALUES (?, 'release', ?, ?, ?)`, d.id, cents(d.amount), currency(d.currency), now);
+    if (status === "completed") db.run(`UPDATE users SET deals_done = deals_done + 1 WHERE id IN (?, ?)`, d.buyerId, d.sellerId);
     report.deals++;
   }
   // A reserved item whose deal could not be carried over is taken off sale; its owner can relist it.
   db.run(`UPDATE listings SET status = 'withdrawn' WHERE status = 'reserved' AND id NOT IN (SELECT listing_id FROM deals)`);
-  return report;
+  return { ...report, dropped };
 }

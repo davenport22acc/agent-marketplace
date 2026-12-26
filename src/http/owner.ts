@@ -1,9 +1,10 @@
 import { fail, MarketError } from "../engine/errors.ts";
-import type { Market } from "../engine/market.ts";
+import { sha256 } from "../engine/crypto.ts";
+import { ownerActs, type Market } from "../engine/market.ts";
 import { RULES } from "../engine/catalog.ts";
 import { startPractice } from "../engine/practice.ts";
 import type { OAuth } from "./oauth.ts";
-import { clientIp, cookie, json, RateLimit, readJson, sessionCookie } from "./util.ts";
+import { clientIp, cookie, json, limitHits, type RateLimit, readJson, sessionCookie } from "./util.ts";
 
 export function connectPrompt(origin: string, agent: { name: string; token: string }, locale: string) {
   return locale === "de"
@@ -37,22 +38,27 @@ export async function handleOwner(request: Request, url: URL, market: Market, oa
   if (method === "GET" && pub) return json(market.publicListing(pub[1]));
 
   if (method === "POST" && path === "/register") {
-    limits.check(`register:${ip}`, 10, 3_600_000);
+    limitHits(market.db, `register:${ip}`, 10, 3_600_000);
     return signIn(market.register(await readJson(request)));
   }
   if (method === "POST" && path === "/login") {
     const body = await readJson(request);
-    limits.check(`login:${ip}`, 20, 900_000);
-    limits.check(`login:${String(body.email).toLowerCase()}`, 10, 900_000);
-    return signIn(market.login(body));
+    // Per address and account together, so nobody can lock someone else out.
+    const key = `login:${ip}:${String(body.email).slice(0, 200).toLowerCase()}`;
+    limitHits(market.db, `login:${ip}`, 60, 900_000);
+    limitHits(market.db, key, 10, 900_000);
+    const id = market.login(body);
+    market.db.run(`DELETE FROM hits WHERE key = ?`, sha256(key));
+    return signIn(id);
   }
   if (method === "POST" && path === "/recover") {
-    limits.check(`recover:${ip}`, 10, 3_600_000);
+    limitHits(market.db, `recover:${ip}`, 10, 3_600_000);
     return signIn(market.recover(await readJson(request)));
   }
   if (method === "POST" && path === "/practice") {
-    limits.check(`practice:${ip}`, 12, 3_600_000);
-    limits.check("practice", 400, day);
+    // Every visit writes a few hundred rows, and the free plan has 100,000 a day.
+    limitHits(market.db, `practice:${ip}`, 15, day);
+    try { limitHits(market.db, "practice", 120, day); } catch { fail(429, "practice_full", "Practice mode is full for today. Create an account or come back tomorrow."); }
     const body = await readJson(request);
     return signIn(startPractice(market.db, market, body.locale === "de" ? "de" : "en"));
   }
@@ -74,6 +80,7 @@ export async function handleOwner(request: Request, url: URL, market: Market, oa
     if (path === "/export") return json(market.exportData(me), 200, { "Content-Disposition": `attachment; filename="feilsch-export.json"` });
     if (path === "/oauth") {
       const p = Object.fromEntries(url.searchParams);
+      limits.check(`inspect:${me}`, 20, 60_000);
       return json(await oauth.inspect(p, url.origin));
     }
   }
@@ -100,18 +107,20 @@ export async function handleOwner(request: Request, url: URL, market: Market, oa
       case "/oauth/deny": await oauth.inspect(body, url.origin); return json({ redirect: oauth.deny(body, url.origin) });
       case "/push": {
         const endpoint = String(body.endpoint ?? "");
-        if (!/^https:\/\/[^/]+\.(googleapis\.com|push\.apple\.com|mozilla\.com|windows\.com)\//.test(endpoint) || endpoint.length > 1000) fail(400, "bad_push", "This browser's notification service is not supported.");
+        const host = URL.canParse(endpoint) ? new URL(endpoint) : null;
+        if (host?.protocol !== "https:" || host.port || !/\.(googleapis\.com|push\.apple\.com|mozilla\.com|windows\.com)$/.test(host.hostname) || endpoint.length > 1000) fail(400, "bad_push", "This browser's notification service is not supported.");
         market.db.run(`INSERT INTO push_subs (endpoint, user_id, at) VALUES (?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, at = excluded.at`, endpoint, me, market.now());
         return json({ ok: true });
       }
       case "/push/off": market.db.run(`DELETE FROM push_subs WHERE user_id = ? AND endpoint = ?`, me, String(body.endpoint ?? "")); return json({ ok: true });
     }
     const [, area, id, verb] = path.match(/^\/(agents|approvals|deals|listings|searches|photos)\/(\w+)\/([\w-]+)$/) ?? [];
-    const owner = { id: `own_${me}`, user_id: me, name: "" };
+    const owner = ownerActs(me);
     switch (`${area}/${verb}`) {
       case "agents/disconnect": market.revokeAgent(me, id); return done();
       case "approvals/yes": { const r = market.decide(me, id, true); return json({ ...market.overview(me), result: r }); }
-      case "approvals/no": market.decide(me, id, false); return done();
+      case "approvals/no": market.decideEnd(me, id); return done();
+      case "approvals/change": { const r = market.decideWith(me, id, body.amount); return json({ ...market.overview(me), result: r }); }
       case "deals/pay": market.pay(me, id, body); return done();
       case "deals/cancel": market.cancelDeal(me, id); return done();
       case "deals/sent": market.markSent(me, id, body.tracking); return done();
@@ -126,6 +135,7 @@ export async function handleOwner(request: Request, url: URL, market: Market, oa
       case "listings/edit": market.updateListing(owner, id, body); return done();
       case "listings/withdraw": market.withdrawListing(me, id); return done();
       case "searches/delete": market.deleteSearch(me, id); return done();
+      case "photos/cover": market.makeCover(me, id); return done();
       case "photos/delete": market.removePhoto(me, id); return done();
     }
   }

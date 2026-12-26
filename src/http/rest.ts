@@ -1,4 +1,5 @@
 import { ACTIONS, jsonSchema, parseInput, type Action } from "../engine/actions.ts";
+import { sha256 } from "../engine/crypto.ts";
 import { fail } from "../engine/errors.ts";
 import type { Agent, Market } from "../engine/market.ts";
 import { json, readJson } from "./util.ts";
@@ -8,6 +9,8 @@ const routes = ACTIONS.map((action) => {
   const pattern = new RegExp(`^${action.path.replace(/\{(\w+)\}/g, (_, name) => { names.push(name); return "([^/]+)"; })}$`);
   return { action, pattern, names };
 });
+
+const safeDecode = (v: string) => { try { return decodeURIComponent(v); } catch { return fail(400, "bad_input", "The path is not valid."); } };
 
 /** Paths from the first version, so prompts people pasted back then keep working. */
 function modernPath(path: string) {
@@ -25,13 +28,13 @@ export async function handleRest(request: Request, url: URL, market: Market, age
     fail(404, "no_such_path", `Unknown path. See ${url.origin}/agent.txt.`);
   }
   const { action, pattern, names } = route;
-  const values = path.match(pattern)!.slice(1).map(decodeURIComponent);
+  const values = path.match(pattern)!.slice(1).map(safeDecode);
   const raw: Record<string, unknown> = action.method === "GET" || action.method === "DELETE" ? Object.fromEntries(url.searchParams) : await readJson(request);
   names.forEach((name, i) => (raw[name] = values[i]));
   const input = parseInput(action, raw);
   const run = () => action.run({ market, agent, origin: url.origin }, input);
-  const key = action.readOnly ? null : request.headers.get("idempotency-key");
-  return json(market.once(agent, key, `${action.name} ${JSON.stringify(input)}`, run));
+  const key = action.readOnly || action.name === "add_photo" ? null : request.headers.get("idempotency-key");
+  return json(market.once(agent, key, sha256(`${action.name} ${JSON.stringify(input)}`), run));
 }
 
 export function openapi(origin: string) {

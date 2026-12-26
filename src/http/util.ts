@@ -1,3 +1,5 @@
+import { sha256 } from "../engine/crypto.ts";
+import type { Db } from "../engine/db.ts";
 import { MarketError } from "../engine/errors.ts";
 
 export const json = (data: unknown, status = 200, headers: HeadersInit = {}) =>
@@ -36,7 +38,20 @@ export const bearer = (request: Request) => {
   return /^bearer /i.test(h) ? h.slice(7).trim() : "";
 };
 
-/** Fixed window counter, kept in memory. Good enough for one Durable Object; a restart only forgives. */
+/** For the few limits that protect accounts and storage. Kept in the database, so a restart does not reset them. */
+export function limitHits(db: Db, key: string, max: number, windowMs: number) {
+  const now = Date.now();
+  const id = sha256(key);
+  const hit = db.get<{ start: number; n: number }>(`SELECT start, n FROM hits WHERE key = ?`, id);
+  if (!hit || now - hit.start >= windowMs) return db.run(`INSERT INTO hits (key, start, n) VALUES (?, ?, 1) ON CONFLICT(key) DO UPDATE SET start = excluded.start, n = 1`, id, now);
+  if (hit.n >= max) {
+    const retryAfter = Math.ceil((hit.start + windowMs - now) / 1000);
+    throw new MarketError(429, "slow_down", "Too many attempts. Try again later.", { retryAfter });
+  }
+  db.run(`UPDATE hits SET n = n + 1 WHERE key = ?`, id);
+}
+
+/** Fixed window counter for ordinary traffic, kept in memory. A restart only forgives. */
 export class RateLimit {
   private hits = new Map<string, { start: number; n: number }>();
   check(key: string, max: number, windowMs: number) {

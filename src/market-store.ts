@@ -10,7 +10,7 @@ import { OAuth } from "./http/oauth.ts";
 import { handleOwner } from "./http/owner.ts";
 import { Push } from "./http/push.ts";
 import { handleRest } from "./http/rest.ts";
-import { bearer, cookie, errorResponse, json, RateLimit, readJson } from "./http/util.ts";
+import { bearer, clientIp, cookie, errorResponse, json, limitHits, RateLimit, readJson } from "./http/util.ts";
 
 /** Moments worth a phone notification. Everything else waits in the app. */
 const URGENT = new Set(["approval_needed", "deal_agreed", "deal_paid", "deal_sent", "deal_problem", "split_proposed", "deal_refunded", "deal_cancelled"]);
@@ -25,6 +25,7 @@ export class MarketStore extends DurableObject<Env> {
   private oauth: OAuth;
   private push: Push;
   private limits = new RateLimit();
+  private broken = false;
   private origin = "https://agent-marketplace.davenport-agent-marketplace.workers.dev";
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -32,7 +33,11 @@ export class MarketStore extends DurableObject<Env> {
     this.db = durableDb(ctx.storage);
     migrate(this.db);
     this.market = new Market(this.db, { onChange: (userId, kinds) => this.changed(userId, kinds) });
-    this.importOnce();
+    try { this.importOnce(); } catch (error) {
+      // Nothing was changed. The old data is still there, so refuse work instead of starting empty.
+      console.error("import failed", error);
+      this.broken = true;
+    }
     this.oauth = new OAuth(this.market);
     this.push = new Push(this.db);
   }
@@ -49,6 +54,7 @@ export class MarketStore extends DurableObject<Env> {
           })
         : {};
       this.db.run(`INSERT INTO meta (key, value) VALUES ('imported', ?)`, JSON.stringify(report));
+      this.db.run(`INSERT INTO meta (key, value) VALUES ('imported_at', ?)`, String(Date.now()));
       console.log("import finished", report);
     });
   }
@@ -60,21 +66,37 @@ export class MarketStore extends DurableObject<Env> {
     if (kinds.some((k) => URGENT.has(k))) this.ctx.waitUntil(this.push.wake(userId, this.origin).catch((e) => console.error("push", e)));
   }
 
-  /** Lets time pass and plans the next wake-up. */
+  /** Lets time pass and plans the next wake-up. Runs after the answer is decided, so it must never spoil it. */
   private async settle() {
+    if (this.broken) return;
+    try { await this.passTime(); } catch (error) { console.error("settle", error); }
+  }
+
+  private async passTime() {
     const now = Date.now();
     const due = this.market.nextDue();
     if (due !== null && due <= now) this.market.tick();
     const practice = playPractice(this.db, this.market);
     const housekeeping = Number(this.db.get(`SELECT value FROM meta WHERE key = 'housekeeping'`)?.value ?? 0);
     if (now - housekeeping > 3_600_000) {
-      this.market.tick();
+      this.market.housekeeping();
+      this.dropLegacy(now);
       this.db.run(`INSERT OR REPLACE INTO meta (key, value) VALUES ('housekeeping', ?)`, String(now));
     }
-    const next = Math.min(practice ?? Infinity, this.market.nextDue() ?? Infinity, now + 6 * 3_600_000);
+    // Planning costs a write, so only do it when something is due earlier than already planned.
+    const at = Math.max(Math.min(practice ?? Infinity, this.market.nextDue() ?? Infinity, now + 6 * 3_600_000), now + 1000);
     const planned = await this.ctx.storage.getAlarm();
-    const at = Math.max(next, now + 1000);
-    if (planned === null || planned <= now || Math.abs(planned - at) > 500) await this.ctx.storage.setAlarm(at);
+    if (planned === null || planned <= now || at < planned - 500) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** The first version's data stays for 30 days in case of a rollback. Then it has to go, it holds personal data. */
+  private dropLegacy(now: number) {
+    const { kv } = this.ctx.storage;
+    if (kv.get("state") === undefined) return;
+    const since = Number(this.db.get(`SELECT value FROM meta WHERE key = 'imported_at'`)?.value ?? now);
+    if (now - since < 30 * 86_400_000) return;
+    for (const [key] of kv.list({ prefix: "photo:" })) kv.delete(key);
+    kv.delete("state");
   }
 
   async alarm() {
@@ -84,6 +106,7 @@ export class MarketStore extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (this.broken) return json({ error: "The marketplace is being repaired. Your data is safe.", code: "repair" }, 503, { "Retry-After": "3600" });
     try {
       if (path.startsWith("/api/") || path.startsWith("/v1/") || path === "/mcp") this.catchUp();
       const response = await this.route(request, url, path);
@@ -108,6 +131,7 @@ export class MarketStore extends DurableObject<Env> {
     if (path.startsWith("/oauth/") && request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (path.startsWith("/oauth/") && request.method === "POST") {
       this.limits.check(`oauth:${request.headers.get("cf-connecting-ip")}`, 120, 60_000);
+      if (path === "/oauth/register") limitHits(this.db, `oauth:${clientIp(request)}`, 20, 3_600_000);
       if (path === "/oauth/register") return withCors(this.oauth.register(await readJson(request)));
       const form = new URLSearchParams(await request.text());
       if (path === "/oauth/token") return withCors(this.oauth.token(form));
@@ -115,8 +139,8 @@ export class MarketStore extends DurableObject<Env> {
     }
     const photo = path.match(/^\/photos\/(\w+)$/);
     if (request.method === "GET" && photo) {
-      const p = this.market.photo(photo[1]);
-      return new Response(p.bytes, { headers: { "Content-Type": p.mime, "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'" } });
+      const p = this.market.photo(photo[1], () => { try { return this.market.userFromSession(cookie(request, "session")).id; } catch { return ""; } });
+      return new Response(p.bytes, { headers: { "Content-Type": p.mime, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'" } });
     }
     if (path === "/mcp") return handleMcp(request, this.market, url.origin, () => this.agent(request));
     if (path.startsWith("/v1/")) return await handleRest(request, url, this.market, this.agent(request));
@@ -128,6 +152,8 @@ export class MarketStore extends DurableObject<Env> {
 
   private agent(request: Request) {
     const token = bearer(request);
+    // Checking a token of the first version is slow on purpose, so guesses have to be rare.
+    if (/^[0-9a-f]{48}$/.test(token)) this.limits.check(`oldtoken:${clientIp(request)}`, 60, 60_000);
     try {
       const agent = this.market.agentFromToken(token, request.headers.get("x-agent-name") ?? "");
       this.limits.check(`agent:${agent.id}`, 120, 60_000);
