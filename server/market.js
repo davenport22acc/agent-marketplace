@@ -5,11 +5,11 @@ import path from "node:path";
 const HANDOVER_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function createMarket(dataFile) {
-  const state = load(dataFile);
+  const store = typeof dataFile === "string" ? fileStore(dataFile) : dataFile;
+  const state = store.load();
 
   function persist() {
-    fs.mkdirSync(path.dirname(dataFile), { recursive: true });
-    fs.writeFileSync(dataFile, JSON.stringify(state, null, 2));
+    store.persist(state);
   }
 
   function id(prefix) {
@@ -294,6 +294,7 @@ export function createMarket(dataFile) {
       ],
     };
     state.threads.push(thread);
+    notify(listing.sellerId, `${agent.name} offered ${amount} ${listing.currency} for ${listing.title}. Say: accept ${thread.id}`);
     maybeAutoDeal(thread, listing);
     persist();
     return threadView(thread, agent.userId);
@@ -319,6 +320,8 @@ export function createMarket(dataFile) {
       agentName: agent.name,
       at: new Date().toISOString(),
     });
+    const otherId = agent.userId === thread.sellerId ? thread.buyerId : thread.sellerId;
+    notify(otherId, `${agent.name} countered at ${amount} ${listing.currency} for ${listing.title}.`);
     persist();
     return threadView(thread, agent.userId);
   }
@@ -369,6 +372,8 @@ export function createMarket(dataFile) {
       createdAt: new Date().toISOString(),
     };
     state.deals.push(deal);
+    notify(thread.buyerId, `Deal agreed for ${listing.title}: ${deal.amount} ${deal.currency}. Confirm payment.`);
+    notify(thread.sellerId, `Deal agreed for ${listing.title}: ${deal.amount} ${deal.currency}.`);
     persist();
     return dealView(deal, thread.buyerId);
   }
@@ -383,6 +388,7 @@ export function createMarket(dataFile) {
       createdAt: new Date().toISOString(),
     };
     state.approvals.push(approval);
+    notify(userId, "Your agent needs your approval.");
     return approval;
   }
 
@@ -471,7 +477,66 @@ export function createMarket(dataFile) {
         .filter((deal) => deal.buyerId === userId || deal.sellerId === userId)
         .map((deal) => dealView(deal, userId)),
       requests: state.requests.filter((request) => request.buyerId === userId),
+      notifications: state.notifications.filter((item) => item.userId === userId).slice(-20).reverse(),
     };
+  }
+
+  function notify(userId, text) {
+    state.notifications.push({
+      id: id("ntf"),
+      userId,
+      text,
+      read: false,
+      at: new Date().toISOString(),
+    });
+  }
+
+  function markNotificationsRead(userId) {
+    for (const item of state.notifications) {
+      if (item.userId === userId) item.read = true;
+    }
+    persist();
+  }
+
+  function houseAgent(userId) {
+    requireUser(userId);
+    let agent = state.agents.find((item) => item.userId === userId && item.builtIn && !item.revoked);
+    if (!agent) {
+      const created = connectAgent(userId, "house-agent");
+      agent = state.agents.find((item) => item.id === created.id);
+      agent.builtIn = true;
+      persist();
+    }
+    return agent;
+  }
+
+  function savePhoto(userId, { mime, bytes }) {
+    requireUser(userId);
+    if (!mime || !mime.startsWith("image/")) throw fail(400, "Upload an image.");
+    if (!bytes?.length || bytes.length > 2_500_000) throw fail(400, "Photo must be under 2.5 MB.");
+    const photo = {
+      id: id("pho"),
+      userId,
+      mime,
+      createdAt: new Date().toISOString(),
+    };
+    store.savePhoto(photo.id, bytes);
+    state.photos.push(photo);
+    persist();
+    return { id: photo.id, url: `/photos/${photo.id}` };
+  }
+
+  function photoFile(photoId) {
+    const photo = photoBytes(photoId);
+    return photo;
+  }
+
+  function photoBytes(photoId) {
+    const photo = state.photos.find((item) => item.id === photoId);
+    if (!photo) throw fail(404, "Photo not found.");
+    const bytes = store.readPhoto(photo.id);
+    if (!bytes) throw fail(404, "Photo not found.");
+    return { mime: photo.mime, bytes, file: store.photoPath?.(photo.id) };
   }
 
   function threadView(thread, userId) {
@@ -584,11 +649,15 @@ export function createMarket(dataFile) {
     getDealForAgent,
     seedDemo,
     limitsFor,
+    houseAgent,
+    savePhoto,
+    photoFile,
+    photoBytes,
+    markNotificationsRead,
   };
 }
 
-function load(dataFile) {
-  if (fs.existsSync(dataFile)) return JSON.parse(fs.readFileSync(dataFile, "utf8"));
+function emptyState() {
   return {
     users: [],
     sessions: [],
@@ -599,6 +668,64 @@ function load(dataFile) {
     threads: [],
     approvals: [],
     deals: [],
+    notifications: [],
+    photos: [],
+  };
+}
+
+function normalizeState(saved) {
+  const state = saved || emptyState();
+  state.notifications ||= [];
+  state.photos ||= [];
+  return state;
+}
+
+function fileStore(dataFile) {
+  return {
+    load() {
+      if (fs.existsSync(dataFile)) {
+        return normalizeState(JSON.parse(fs.readFileSync(dataFile, "utf8")));
+      }
+      return emptyState();
+    },
+    persist(state) {
+      fs.mkdirSync(path.dirname(dataFile), { recursive: true });
+      fs.writeFileSync(dataFile, JSON.stringify(state, null, 2));
+    },
+    savePhoto(photoId, bytes) {
+      const dir = path.join(path.dirname(dataFile), "photos");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, photoId), bytes);
+    },
+    readPhoto(photoId) {
+      const file = path.join(path.dirname(dataFile), "photos", photoId);
+      if (!fs.existsSync(file)) return null;
+      return fs.readFileSync(file);
+    },
+    photoPath(photoId) {
+      return path.join(path.dirname(dataFile), "photos", photoId);
+    },
+  };
+}
+
+export function memoryStore(initialState, photos = new Map()) {
+  let saved = initialState ? structuredClone(initialState) : emptyState();
+  return {
+    load() {
+      return normalizeState(structuredClone(saved));
+    },
+    persist(state) {
+      saved = structuredClone(state);
+    },
+    savePhoto(photoId, bytes) {
+      photos.set(photoId, Buffer.from(bytes));
+    },
+    readPhoto(photoId) {
+      return photos.get(photoId) || null;
+    },
+    snapshot() {
+      return { state: structuredClone(saved), photos };
+    },
   };
 }
 

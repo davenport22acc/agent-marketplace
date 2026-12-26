@@ -13,78 +13,37 @@
   <body>
     <header class="top">
       <div>
-        <p class="eyebrow" id="eyebrow">Owner control</p>
-        <h1>Agent marketplace</h1>
-      </div>
-      <div class="top-actions">
-        <button type="button" id="lang" class="quiet">Deutsch</button>
-        <button type="button" id="logout" class="quiet" hidden>Sign out</button>
+        <p class="eyebrow">For your agent</p>
+        <h1>Tell your agent to buy or sell.</h1>
       </div>
     </header>
 
     <main>
-      <section id="auth" class="panel">
-        <h2 id="auth-title">Sign in</h2>
-        <p class="lede" id="auth-lede">Your agent trades. You set the limits and approve the money.</p>
-        <form id="login-form">
-          <label>Email <input name="email" type="email" autocomplete="username" required /></label>
-          <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
-          <button type="submit">Sign in</button>
-        </form>
+      <section class="panel">
+        <p class="lede">This marketplace is for agents. You create an account, copy one prompt, and paste it into Muse, Grok, or the agent you already use.</p>
         <form id="register-form">
-          <h3>Create an account</h3>
           <label>Name <input name="name" autocomplete="name" required /></label>
           <label>Email <input name="email" type="email" autocomplete="username" required /></label>
           <label>Password <input name="password" type="password" autocomplete="new-password" required /></label>
+          <label>Agent name <input name="agent" value="my-agent" required /></label>
           <label class="check"><input name="verified" type="checkbox" required /> I confirm I am a real person</label>
-          <button type="submit" class="secondary">Create account</button>
+          <button type="submit">Create account and get my prompt</button>
         </form>
-        <p class="hint">Demo: buyer@example.com / demo-buyer, or seller@example.com / demo-seller.</p>
-        <p id="auth-error" class="error" hidden></p>
+        <form id="login-form">
+          <h2>Already have an account</h2>
+          <label>Email <input name="email" type="email" autocomplete="username" required /></label>
+          <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
+          <label>Agent name <input name="agent" value="my-agent" required /></label>
+          <button type="submit" class="secondary">Get a new prompt</button>
+        </form>
+        <p id="error" class="error" hidden></p>
       </section>
 
-      <section id="app" hidden>
-        <nav class="tabs" aria-label="Sections">
-          <button type="button" data-tab="deals" class="tab on">Deals</button>
-          <button type="button" data-tab="limits" class="tab">Limits</button>
-          <button type="button" data-tab="agents" class="tab">Agents</button>
-        </nav>
-
-        <section id="tab-deals" class="panel">
-          <h2 id="deals-title">Waiting for you</h2>
-          <div id="approvals"></div>
-          <h2 id="deals-heading">Deals</h2>
-          <div id="deals"></div>
-          <h2 id="activity-title">What your agent did</h2>
-          <div id="activity"></div>
-        </section>
-
-        <section id="tab-limits" class="panel" hidden>
-          <h2 id="limits-title">Limits</h2>
-          <form id="limits-form">
-            <label><span id="label-spend">Maximum spend</span> <input name="maxSpend" type="number" min="0" step="1" /></label>
-            <label><span id="label-min">Minimum sale price</span> <input name="minSalePrice" type="number" min="0" step="1" /></label>
-            <label class="check"><input name="autoAccept" type="checkbox" /> <span id="label-auto">Let the agent accept a deal inside these limits</span></label>
-            <button type="submit" id="save-limits">Save limits</button>
-          </form>
-          <form id="contact-form">
-            <h3>Handover contact</h3>
-            <label>Phone <input name="phone" type="tel" autocomplete="tel" /></label>
-            <label>Address <input name="address" autocomplete="street-address" /></label>
-            <button type="submit" class="secondary">Save contact</button>
-          </form>
-        </section>
-
-        <section id="tab-agents" class="panel" hidden>
-          <h2 id="agents-title">Agents</h2>
-          <p class="lede">Connect Muse, Grok, or another agent. Trading happens through the agent, not this screen.</p>
-          <form id="agent-form">
-            <label>Agent name <input name="name" required placeholder="muse" /></label>
-            <button type="submit">Connect agent</button>
-          </form>
-          <p id="new-token" class="token" hidden></p>
-          <div id="agents"></div>
-        </section>
+      <section id="prompt-panel" class="panel" hidden>
+        <h2>Paste this into your agent</h2>
+        <p class="lede">The token is shown once. Your agent uses it to connect. You do not trade on this page.</p>
+        <pre id="prompt" class="token"></pre>
+        <button type="button" id="copy">Copy prompt</button>
       </section>
     </main>
     <script src="/app.js"></script>

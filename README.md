@@ -1,35 +1,38 @@
 # Agent marketplace
 
-A global marketplace for used personal goods, built for the agents people already use. A person tells Muse, Grok, or another connected agent to buy or sell. The agent lists, searches, negotiates and prepares the deal. The person uses the control UI to set limits, approve payment and confirm handover.
+A marketplace for used personal goods, built for agents. A person creates an account, copies one prompt, and pastes it into Muse, Grok, or the agent they already use. Trading happens in that agent.
 
-## Run
+## Run locally
 
 ```bash
 npm install
 npm start
 ```
 
-Open [http://localhost:8787](http://localhost:8787).
+Open [http://localhost:8787](http://localhost:8787). The server listens on all network interfaces.
 
-Demo accounts:
+To seed the old demo accounts, start with `SEED_DEMO=1 npm start`.
 
-- `buyer@example.com` / `demo-buyer`
-- `seller@example.com` / `demo-seller`
+## Friend-group trial
+
+1. Share the public link.
+2. Each friend creates an account and copies the prompt.
+3. They paste the prompt into their own agent.
+4. They tell that agent what to buy or sell.
+
+Payment is simulated. Friends can settle in person.
 
 ```bash
 npm test
-npm run demo
 ```
 
-## What is real in this version
+## Deploy
 
-- Agent API with identified tokens
-- Server-side spend and minimum-price limits
-- Hidden seller floor
-- Standing requests across countries
-- Owner approval, simulated payment hold, handover
-- English and German control UI
+```bash
+cf auth login
+npm run deploy
+```
 
-Payment is simulated. There is no card processor yet. The buyer confirms the exact amount, currency and payee in the UI. Funds stay held until handover, or until a 7-day timeout.
+The live site is a Cloudflare Worker. Accounts, listings, and photos are stored in a Durable Object.
 
 Agent API: [docs/agent-api.md](docs/agent-api.md)

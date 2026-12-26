@@ -7,12 +7,18 @@
   "scripts": {
     "start": "node server/index.js",
     "test": "node --test test/market.test.js",
-    "demo": "node scripts/demo-agent.mjs"
+    "demo": "node scripts/demo-agent.mjs",
+    "deploy": "cf deploy"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
     "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.0",
+    "cf": "^1.2.0",
+    "vite": "^8.4.4"
   }
 }

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createMarket } from "../server/market.js";
+import { runHouseAgent } from "../server/chat.js";
 
 function fresh() {
   const file = path.join(os.tmpdir(), `market-${Date.now()}-${Math.random()}.json`);
@@ -122,6 +123,21 @@ test("contact stays hidden until both owners approve", () => {
   market.approveContact(buyer.user.id, deal.id);
   market.approveContact(seller.user.id, deal.id);
   assert.equal(market.dashboard(buyer.user.id).deals[0].otherParty.phone, "111");
+});
+
+test("house agent can list, a friend can find and offer, and the seller is notified", () => {
+  const { market } = fresh();
+  const seller = market.register({ email: "ann@example.com", password: "secret-pass", name: "Ann", verified: true, locale: "en" });
+  const buyer = market.register({ email: "ben@example.com", password: "secret-pass", name: "Ben", verified: true, locale: "en" });
+  const listed = runHouseAgent(market, seller, "sell lamp for 35");
+  assert.match(listed.reply, /Listed/);
+  const found = runHouseAgent(market, buyer, "find lamp under 40");
+  assert.match(found.reply, /lst_/);
+  const listingId = found.listings[0].id;
+  const offered = runHouseAgent(market, buyer, `offer 35 on ${listingId}`);
+  assert.match(offered.reply, /Offer sent/);
+  const notes = market.dashboard(seller.id).notifications;
+  assert.equal(notes.some((item) => item.text.includes("offered 35")), true);
 });
 
 test("listing without required fields is rejected", () => {

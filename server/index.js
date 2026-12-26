@@ -2,14 +2,16 @@ import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMarket } from "./market.js";
+import { runHouseAgent } from "./chat.js";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const market = createMarket(path.join(root, "..", "data", "db.json"));
-const demo = market.seedDemo();
+const demo = process.env.SEED_DEMO === "1" ? market.seedDemo() : null;
 const app = express();
 const port = Number(process.env.PORT || 8787);
+const host = process.env.HOST || "0.0.0.0";
 
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "4mb" }));
 app.use(express.static(path.join(root, "..", "public")));
 
 function sessionToken(req) {
@@ -53,6 +55,7 @@ app.post("/api/register", (req, res) => {
 app.post("/api/login", (req, res) => {
   try {
     const result = market.login(req.body || {});
+    market.houseAgent(result.user.id);
     res.setHeader("Set-Cookie", `session=${result.token}; HttpOnly; Path=/; SameSite=Lax`);
     res.json(result.user);
   } catch (error) {
@@ -68,6 +71,11 @@ app.post("/api/logout", (req, res) => {
 
 app.get("/api/dashboard", withUser, (req, res) => {
   res.json(market.dashboard(req.user.id));
+});
+
+app.post("/api/notifications/read", withUser, (req, res) => {
+  market.markNotificationsRead(req.user.id);
+  res.json({ ok: true });
 });
 
 app.put("/api/limits", withUser, (req, res) => {
@@ -94,9 +102,57 @@ app.post("/api/agents", withUser, (req, res) => {
   }
 });
 
+app.post("/api/connect-prompt", withUser, (req, res) => {
+  try {
+    const agentName = String(req.body?.agent || "my-agent").trim() || "my-agent";
+    const created = market.connectAgent(req.user.id, agentName);
+    const origin = `${req.protocol}://${req.get("host")}`;
+    const prompt = [
+      `You are my agent for the marketplace at ${origin}.`,
+      `Your name is ${created.name}`,
+      `Your token is ${created.token}`,
+      `Read ${origin}/agent.txt and follow it.`,
+      `On every marketplace request send Authorization: Bearer ${created.token} and X-Agent-Name: ${created.name}.`,
+      `I will tell you what to buy or sell. Ask me before any payment.`,
+    ].join("\n");
+    res.json({ prompt, agent: created.name });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
 app.post("/api/agents/:id/revoke", withUser, (req, res) => {
   try {
     res.json(market.revokeAgent(req.user.id, req.params.id));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.post("/api/photos", withUser, (req, res) => {
+  try {
+    const mime = req.body?.mime || "";
+    const bytes = Buffer.from(req.body?.data || "", "base64");
+    res.json(market.savePhoto(req.user.id, { mime, bytes }));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.post("/api/chat", withUser, (req, res) => {
+  try {
+    market.houseAgent(req.user.id);
+    res.json(runHouseAgent(market, req.user, req.body?.message, req.body?.photoUrl));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.get("/photos/:id", (req, res) => {
+  try {
+    const photo = market.photoBytes(req.params.id);
+    res.setHeader("Content-Type", photo.mime);
+    res.send(Buffer.from(photo.bytes));
   } catch (error) {
     sendError(res, error);
   }
@@ -204,11 +260,9 @@ app.get("/health", (_req, res) => {
 
 setInterval(() => market.releaseTimeouts(), 60 * 60 * 1000);
 
-app.listen(port, () => {
-  console.log(`Agent marketplace on http://localhost:${port}`);
+app.listen(port, host, () => {
+  console.log(`Agent marketplace on http://${host}:${port}`);
   if (demo) {
-    console.log("Demo seller agent grok-demo and buyer agent muse-demo are ready.");
-    console.log(`Seller token: ${demo.sellerAgent.token}`);
-    console.log(`Buyer token: ${demo.buyerAgent.token}`);
+    console.log("Demo accounts are seeded.");
   }
 });
