@@ -1,0 +1,18 @@
+Pictures in practice mode
+=========================
+Rendered by us from 3D models in the Khronos glTF Sample Assets
+https://github.com/KhronosGroup/glTF-Sample-Assets
+
+CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+  Sheen Wood Leather Sofa    (c) 2024 Darmstadt Graphics Group GmbH, by Eric Chadwick; original asset by Fran Calvente, CC0
+  Iridescence Lamp           (c) 2022 Wayfair, LLC, by Eric Chadwick
+  Chair Damask Purplegold    (c) 2021 Wayfair, by Eric Chadwick
+  Materials Variants Shoe    (c) 2021 Shopify
+
+CC0 1.0
+  Sheen Chair                by Eric Chadwick, Wayfair, LLC
+  Antique Camera             by Maximillan Kamps, UX3D
+  Flight Helmet              converted by Gary Hsu
+  Boom Box                   Microsoft
+
+Changes: placed in a room, lit, photographed, cropped, compressed.

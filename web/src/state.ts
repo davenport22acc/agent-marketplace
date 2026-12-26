@@ -24,10 +24,10 @@ export function useApp() {
 export function go(path: string, replace = false) {
   if (path === location.pathname + location.search) { scrollTo({ top: 0, behavior: "smooth" }); return; }
   history[replace ? "replaceState" : "pushState"](null, "", path);
-  set({ path: location.pathname });
+  set({ path: location.pathname, toast: null });
   scrollTo(0, 0);
 }
-addEventListener("popstate", () => set({ path: location.pathname }));
+addEventListener("popstate", () => { if (location.pathname !== state.path) set({ path: location.pathname, toast: null }); });
 document.addEventListener("click", (e) => {
   const a = (e.target as Element).closest?.("a");
   if (!a || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || a.target || a.origin !== location.origin || a.hasAttribute("data-out") || a.hasAttribute("download")) return;

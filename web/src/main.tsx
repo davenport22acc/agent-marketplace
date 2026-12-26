@@ -2,7 +2,7 @@ import "@fontsource-variable/bricolage-grotesque/wght.css";
 import "@fontsource-variable/hanken-grotesk/index.css";
 import "./style.css";
 import { render } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { Deal, Me, News } from "./api.ts";
 import { AgentPage, Connect } from "./agent.tsx";
 import { Consent } from "./consent.tsx";
@@ -13,7 +13,7 @@ import { Items, PublicItem } from "./items.tsx";
 import { Ask, Negotiation, ThreadRow, useMore } from "./negotiations.tsx";
 import { api } from "./api.ts";
 import { connect, go, refresh, signOut, useApp } from "./state.ts";
-import { Button, Mark, Pic, Toast } from "./ui.tsx";
+import { Button, Mark, Pic, Sheet, Toast } from "./ui.tsx";
 import { AuthSheet, Welcome, type AuthMode } from "./welcome.tsx";
 
 const TABS: [string, "now" | "deals" | "items" | "agent", IconName][] = [["/", "now", "now"], ["/deals", "deals", "handshake"], ["/items", "items", "tag"], ["/agent", "agent", "bot"]];
@@ -24,7 +24,17 @@ function App() {
   useEffect(() => { void refresh(); }, []);
   useEffect(() => { if (me) connect(); }, [me?.user.id]);
   const waiting = me ? me.approvals.length + me.deals.filter((d) => dealTodo(d) && d.status !== "completed").length : 0;
-  useEffect(() => { document.title = path.startsWith("/l/") ? document.title : `${waiting ? `(${waiting}) ` : ""}Feilsch`; }, [waiting, path]);
+  const [leaving, setLeaving] = useState(false);
+  const tab = TABS.find(([href]) => href === path);
+  const about = me && (me.threads.find((x) => path === `/n/${x.id}`) ?? me.deals.find((d) => path === `/deals/${d.id}`))?.title;
+  useEffect(() => { if (!path.startsWith("/l/")) document.title = `${waiting ? `(${waiting}) ` : ""}${about ?? (me && tab ? t(tab[1]) : "")}${about || (me && tab) ? " · " : ""}Feilsch`; }, [waiting, path, about, me?.user.locale]);
+  // Screen readers and keyboards continue at the new page's heading.
+  const shown = useRef(path);
+  useEffect(() => {
+    if (shown.current === path) return;
+    shown.current = path;
+    document.querySelector<HTMLElement>("main h1")?.focus({ preventScroll: true });
+  }, [path]);
 
   if (path === "/oauth/authorize") return ready ? <Consent me={me} /> : null;
   const item = path.match(/^\/l\/(\w+)$/);
@@ -35,7 +45,7 @@ function App() {
     return (
       <>
         <header class="top out"><a class="brand" href="/"><Mark /><b>Feilsch</b></a><Button kind="plain" onClick={() => setAuth("in")}>{t("signIn")}</Button></header>
-        <main class="wide-main">{item ? <PublicItem id={item[1]} /> : <Welcome onAuth={setAuth} />}</main>
+        <main class="wide-main">{item ? <PublicItem id={item[1]} me={null} /> : <Welcome onAuth={setAuth} />}</main>
         {auth && <AuthSheet start={auth} onClose={() => setAuth(null)} />}
         <Toast />
       </>
@@ -58,21 +68,22 @@ function App() {
         ))}
       </nav>
       <div class="page">
-        {me.user.practice && <p class="practice"><span>{t("practiceBar")}</span><button class="text" onClick={signOut}>{t("practiceEnd")}</button></p>}
+        {me.user.practice && <p class="practice"><span>{t("practiceBar")}</span><button class="text" onClick={() => setLeaving(true)}>{t("practiceEnd")}</button></p>}
         {!online && <p class="practice off">{t("offline")}</p>}
         <main key={path}>
           {(sub || item) && <button class="back" onClick={() => (history.length > 1 ? history.back() : go(parent))}><Icon name="back" />{t("back")}</button>}
-          {!sub && !item && known && <h1 class="title">{t(TABS.find(([h]) => h === path)![1])}</h1>}
+          {!sub && !item && known && <h1 class="title" tabIndex={-1}>{t(TABS.find(([h]) => h === path)![1])}</h1>}
           {path === "/" && <Now me={me} />}
           {path === "/deals" && <Deals me={me} />}
           {path === "/items" && <Items me={me} />}
           {path === "/agent" && <AgentPage me={me} />}
           {found && sub[1] === "n" && <Negotiation me={me} id={sub[2]} />}
           {found && sub[1] === "deals" && <DealPage me={me} id={sub[2]} />}
-          {item && <PublicItem id={item[1]} />}
+          {item && <PublicItem id={item[1]} me={me} />}
           {!known && !found && <><p class="empty">{t("notFound")}</p><a class="btn soft" href="/"><span>{t("home")}</span></a></>}
         </main>
       </div>
+      {leaving && <Sheet title={t("practiceEnd")} onClose={() => setLeaving(false)}><p>{t("practiceSure")}</p><div class="actions"><Button onClick={async () => { setLeaving(false); await signOut(); }}>{t("practiceEnd")}</Button><Button kind="soft" onClick={() => setLeaving(false)}>{t("stay")}</Button></div></Sheet>}
       <Toast />
     </div>
   );

@@ -48,6 +48,9 @@ export function Field({ label, hint, area, prefix, ...rest }: { label: string; h
     </label>
   );
 }
+export function Choice({ label, name, value, options }: { label: string; name: string; value: string; options: [string, string][] }) {
+  return <label class="field"><span>{label}</span><select name={name}>{options.map(([v, text]) => <option key={v} value={v} selected={v === value}>{text}</option>)}</select></label>;
+}
 export const MoneyField = ({ currency, value, ...p }: { label: string; name: string; currency: string; value?: number; hint?: string; required?: boolean }) =>
   <Field {...p} prefix={currency === "EUR" ? "€" : currency} inputMode="decimal" autocomplete="off" pattern="[0-9]+([.,][0-9]{1,2})?" defaultValue={value === undefined ? "" : String(value)} required />;
 
@@ -70,12 +73,21 @@ export function Sheet({ title, children, onClose }: { title: string; children: C
   useEffect(() => {
     const d = ref.current!;
     d.showModal();
-    return () => d.open && d.close();
+    d.querySelector("h2")?.focus();
+    // The phone's back button closes the sheet instead of leaving the page.
+    history.pushState({ sheet: true }, "");
+    const back = () => leave();
+    addEventListener("popstate", back);
+    return () => {
+      removeEventListener("popstate", back);
+      if (d.open) d.close();
+      if (history.state?.sheet) history.back();
+    };
   }, []);
   return (
     <dialog ref={ref} class="sheet" aria-label={title} onCancel={(e) => { e.preventDefault(); leave(); }} onPointerDown={(e) => { if (e.target === ref.current) leave(); }}>
       <div class="sheet-in">
-        <header><h2>{title}</h2><button class="round" onClick={leave} aria-label={t("close")}><Icon name="x" /></button></header>
+        <header><h2 tabIndex={-1}>{title}</h2><button class="round" onClick={leave} aria-label={t("close")}><Icon name="x" /></button></header>
         {children}
       </div>
     </dialog>

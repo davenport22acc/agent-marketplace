@@ -1,5 +1,5 @@
 import type { Market } from "../../src/engine/market.ts";
-import { errorText } from "./i18n.ts";
+import { errorText, t } from "./i18n.ts";
 
 export type Me = ReturnType<Market["overview"]>;
 export type Thread = Me["threads"][number];
@@ -27,7 +27,8 @@ export async function api<T = any>(path: string, body?: unknown): Promise<T> {
 
 /** Phone photos are 4 to 12 MB and carry the location. Redrawing makes them small and drops everything but the picture. */
 export async function shrinkPhoto(file: File): Promise<Blob> {
-  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+  let bitmap: ImageBitmap;
+  try { bitmap = await createImageBitmap(file, { imageOrientation: "from-image" }); } catch { throw new Error(t("badFormat")); }
   const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(bitmap.width * scale);

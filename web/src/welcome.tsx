@@ -7,11 +7,11 @@ import { refresh, startPractice } from "./state.ts";
 import { Button, Check, Field, Form, Pic, Sheet } from "./ui.tsx";
 
 const SCRIPT: { by: "you" | "them"; amount: number; kind: string; en: string; de: string }[] = [
-  { by: "you", amount: 320, kind: "offer", en: "Would you take 320? I can pick it up on Saturday.", de: "Gehen 320? Ich könnte am Samstag abholen." },
-  { by: "them", amount: 400, kind: "counter", en: "It got a new chain and tyres in spring. 400.", de: "Kette und Reifen sind vom Frühjahr. 400." },
-  { by: "you", amount: 350, kind: "counter", en: "There is a scratch on the top tube. 350.", de: "Am Oberrohr ist ein Kratzer. 350." },
+  { by: "you", amount: 320, kind: "offer", en: "I can pick it up on Saturday. Would 320 work?", de: "Ich könnte am Samstag abholen. Passen 320?" },
+  { by: "them", amount: 400, kind: "counter", en: "The fabric is almost new. 400.", de: "Der Stoff ist fast neu. 400." },
+  { by: "you", amount: 350, kind: "counter", en: "There is a mark on the back. 350.", de: "Hinten ist eine Macke. 350." },
   { by: "them", amount: 378, kind: "counter", en: "Fair point. 378.", de: "Stimmt schon. 378." },
-  { by: "you", amount: 360, kind: "counter", en: "Similar ones go for about that. 360.", de: "Ähnliche gehen um den Preis weg. 360." },
+  { by: "you", amount: 360, kind: "counter", en: "Similar ones go for about 360.", de: "Ähnliche gehen für etwa 360 weg." },
   { by: "them", amount: 368, kind: "counter", en: "368 and it is yours.", de: "368 und es gehört dir." },
 ];
 
@@ -38,8 +38,8 @@ function Demo() {
   const name = "Mara";
   return (
     <div class="demo" ref={ref}>
-      <header><Pic category="bikes" /><div><b>{lang === "de" ? "Rennrad aus Stahl, 54 cm" : "Steel road bike, 54 cm"}</b><small>{t("asks", { x: money(420) })}</small></div></header>
-      <Rope key={yes ? "met" : "run"} moves={moves} asking={420} role="buyer" currency="EUR" them={name} agreed={yes} />
+      <header><img src="/practice/chair.jpg" width="960" height="720" alt="" /><div><b>{lang === "de" ? "Samtsessel in Orange" : "Velvet lounge chair, orange"}</b><small>{t("asking")} {money(420)}</small></div></header>
+      <Rope moves={moves} asking={420} role="buyer" currency="EUR" them={name} agreed={yes} />
       <RopeLegend them={name} seller={false} />
       <p class={`demo-line ${line.by}`} key={n}><b>{line.by === "you" ? (lang === "de" ? "Dein Agent" : "Your agent") : (lang === "de" ? "Maras Agent" : "Mara's agent")}</b>{line[lang]}</p>
       <div class={`demo-ask ${done ? "in" : ""}`}>
@@ -56,7 +56,7 @@ export function Welcome({ onAuth }: { onAuth: (mode: AuthMode) => void }) {
     <div class="welcome">
       <section class="hero">
         <div class="hero-text">
-          <h1>{t("heroTitle")}</h1>
+          <h1 tabIndex={-1}>{t("heroTitle")}</h1>
           <p class="lede">{t("heroText")}</p>
           <div class="actions"><Button onClick={startPractice}>{t("tryIt")}</Button><Button kind="soft" onClick={() => onAuth("up")}>{t("signUp")}</Button></div>
           <p class="fine">{t("tryNote")}</p>
@@ -79,7 +79,7 @@ export function Welcome({ onAuth }: { onAuth: (mode: AuthMode) => void }) {
           <div class="grid">{recent.map((l) => <a key={l.id} class="tile" href={`/l/${l.id}`}><span class="hero-pic">{l.photos[0] ? <img src={l.photos[0]} alt="" loading="lazy" /> : <Pic category={l.category} size="l" />}</span><b>{l.title}</b><small>{money(l.price, l.currency)} · {l.location}</small></a>)}</div>
         </section>
       )}
-      <footer class="foot"><p>{t("footTest")}</p><p><a href="/agent.txt" data-out>{t("forAgents")}</a><a href="/openapi.json" data-out>{t("forDevs")}</a></p><LangSwitch /></footer>
+      <footer class="foot"><p>{t("footTest")} <a href="/practice/CREDITS.txt" data-out>{t("credits")}</a></p><p><a href="/agent.txt" data-out>{t("forAgents")}</a><a href="/openapi.json" data-out>{t("forDevs")}</a></p><LangSwitch /></footer>
     </div>
   );
 }

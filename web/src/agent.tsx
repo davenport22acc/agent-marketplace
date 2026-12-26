@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Me } from "./api.ts";
-import { ago, money, setLang, t, type Lang } from "./i18n.ts";
+import { ago, country, money, setLang, t, type Lang } from "./i18n.ts";
 import { Icon } from "./icons.tsx";
 import { accept, act, disconnect, go, set, signOut, toast } from "./state.ts";
 import { Button, Check, CopyBox, Field, Form, MoneyField, Sheet } from "./ui.tsx";
@@ -31,16 +31,19 @@ export function Connect() {
   );
 }
 
+const NEAR = ["AT", "DE", "CH", "LI", "IT"];
+const Chip = ({ on, pick, children }: { on: boolean; pick: () => void; children: string }) => <button type="button" class="chip" aria-pressed={on} onClick={pick}>{on && <Icon name="check" size={15} weight={2.5} />}{children}</button>;
+
 export function AgentPage({ me }: { me: Me }) {
   const [sheet, setSheet] = useState<null | "connect" | "password" | "recovery" | "delete" | { drop: string; name: string }>(null);
   const [code, setCode] = useState("");
   const close = () => { setSheet(null); setCode(""); };
   const l = me.limits;
-  const [auto, setAuto] = useState(l.autoAccept);
+  const setCountries = (countries: string[]) => act("/limits", { countries }, t("saved"));
   useEffect(() => { if (location.hash === "#profile") document.getElementById("profile")?.scrollIntoView(); }, []);
   const used = Math.min(1, l.spentLast30Days / l.maxMonth);
   return (
-    <>
+    <div class="settings">
       <section>
         <h2>{t("agents")}</h2>
         <div class="rows">
@@ -60,13 +63,15 @@ export function AgentPage({ me }: { me: Me }) {
         <div class="card">
           <div class="meter" aria-hidden="true"><i style={{ width: `${used * 100}%` }} /></div>
           <p class="fine">{t("spent", { x: money(l.spentLast30Days, l.currency), y: money(l.maxMonth, l.currency) })}</p>
-          <Form key={`${l.maxDeal}-${l.maxMonth}-${l.countries}`} submit={t("save")} kind="soft" onSubmit={async (v) => {
-            accept(await api("/limits", { maxDeal: v.maxDeal, maxMonth: v.maxMonth, autoAccept: auto, countries: v.countries.split(/[\s,;]+/).filter(Boolean) }));
-            toast(t("saved"));
-          }}>
-            <div class="two"><MoneyField label={t("maxDeal")} name="maxDeal" currency={l.currency} value={l.maxDeal} /><MoneyField label={t("maxMonth")} name="maxMonth" currency={l.currency} value={l.maxMonth} /></div>
-            <Field label={t("countries")} name="countries" defaultValue={l.countries.join(", ")} hint={t("countriesHint")} autocapitalize="characters" autocomplete="off" />
-            <Check checked={auto} onChange={(e: any) => setAuto(e.currentTarget.checked)}>{t("auto")}<small>{t("autoText")}</small></Check>
+          <Check checked={l.autoAccept} onChange={(e: any) => act("/limits", { autoAccept: e.currentTarget.checked }, t("saved"))}>{t("auto")}<small>{t("autoText")}</small></Check>
+          <fieldset class="chips">
+            <legend>{t("countries")}</legend>
+            {NEAR.map((c) => <Chip key={c} on={l.countries.includes(c)} pick={() => setCountries(l.countries.includes(c) ? l.countries.filter((x) => x !== c) : [...l.countries, c])}>{country(c)}</Chip>)}
+            {l.countries.filter((c) => !NEAR.includes(c)).map((c) => <Chip key={c} on pick={() => setCountries(l.countries.filter((x) => x !== c))}>{country(c)}</Chip>)}
+            <Chip on={!l.countries.length} pick={() => setCountries([])}>{t("everywhere")}</Chip>
+          </fieldset>
+          <Form key={`${l.maxDeal}-${l.maxMonth}`} submit={t("save")} kind="soft" onSubmit={async (v) => { accept(await api("/limits", { maxDeal: v.maxDeal, maxMonth: v.maxMonth })); toast(t("saved")); }}>
+            <div class="two pair"><MoneyField label={t("maxDeal")} name="maxDeal" currency={l.currency} value={l.maxDeal} /><MoneyField label={t("maxMonth")} name="maxMonth" currency={l.currency} value={l.maxMonth} /></div>
           </Form>
         </div>
       </section>
@@ -104,7 +109,7 @@ export function AgentPage({ me }: { me: Me }) {
       {sheet === "recovery" && <Sheet title={t("recoveryCode")} onClose={close}>{code ? <><p>{t("recoveryShow")}</p><CopyBox text={code} /></> : <><p>{t("recoveryWarn")}</p><Button onClick={async () => { setCode((await api("/recovery-code", {})).code); }}>{t("makeRecovery")}</Button></>}</Sheet>}
       {sheet === "delete" && <Sheet title={t("deleteAccount")} onClose={close}><Form kind="danger" submit={t("deleteAccount")} onCancel={close} onSubmit={async (v) => { await api("/delete-account", v); disconnect(); set({ me: null }); go("/"); }}><p>{t("deleteSure")}</p><Field label={t("passwordNow")} name="password" type="password" autocomplete="current-password" required /></Form></Sheet>}
       {sheet && typeof sheet === "object" && <Sheet title={t("disconnect")} onClose={close}><p>{t("disconnectSure", { name: sheet.name })}</p><div class="actions"><Button kind="danger" onClick={() => act(`/agents/${sheet.drop}/disconnect`).then(close)}>{t("disconnect")}</Button><Button kind="soft" onClick={close}>{t("cancel")}</Button></div></Sheet>}
-    </>
+    </div>
   );
 }
 
