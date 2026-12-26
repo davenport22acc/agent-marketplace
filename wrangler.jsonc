@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-marketplace",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-18",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // Everything here is answered by the Worker, the rest are static files.
+    "run_worker_first": ["/api/*", "/v1/*", "/mcp", "/oauth/token", "/oauth/register", "/oauth/revoke", "/.well-known/*", "/photos/*", "/health", "/l/*", "/agent.txt", "/openapi.json"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "MARKET", "class_name": "MarketStore" }]
+  },
+  // The live Worker was created with declarative exports. Never switch this to "migrations".
+  "exports": {
+    "MarketStore": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "observability": { "enabled": true }
+}
