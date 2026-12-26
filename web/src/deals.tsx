@@ -3,7 +3,7 @@ import type { Deal, Me } from "./api.ts";
 import { api } from "./api.ts";
 import { ago, has, left, money, t } from "./i18n.ts";
 import { Icon } from "./icons.tsx";
-import { Rope } from "./Rope.tsx";
+import { Rope, RopeLegend } from "./Rope.tsx";
 import { accept, act } from "./state.ts";
 import { Button, Empty, Field, Form, MoneyField, Pic, Sheet, Stars } from "./ui.tsx";
 
@@ -20,7 +20,7 @@ export function dealTodo(d: Deal): string | null {
   if (d.status === "awaiting_payment" && d.role === "buyer") return t("pay", { x: money(d.amount, d.currency) });
   if (d.status === "paid" && d.role === "seller") return d.handover === "shipping" ? t("markSent") : t("codeEnter");
   if (d.status === "sent" && d.role === "buyer") return t("gotIt");
-  if (d.status === "problem" && (d.role === "seller" ? d.split?.by !== "you" : d.split?.by === "them")) return t("problem");
+  if (d.status === "problem" && (d.role === "seller" ? d.split?.by !== "you" : d.split?.by === "them")) return t("answer");
   if (d.status === "completed" && !d.yourRating) return t("rateTitle", { name: first(d) });
   return null;
 }
@@ -141,6 +141,7 @@ export function DealPage({ me, id }: { me: Me; id: string }) {
       {thread && (
         <a class="card chart link" href={`/n/${thread.id}`} aria-label={t("negotiation")}>
           <Rope moves={thread.moves} asking={d.askingPrice} role={d.role} currency={d.currency} them={name} floor={thread.minPrice} agreed celebrate={thread.id} />
+          <RopeLegend them={name} seller={!buyer} />
         </a>
       )}
 

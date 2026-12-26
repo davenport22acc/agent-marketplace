@@ -93,7 +93,8 @@ function Now({ me }: { me: Me }) {
   const [news, more, showMore] = useMore(latest, 8);
   const [seenUntil] = useState(() => me.events.find((e) => e.seen)?.seq ?? 0);
   useEffect(() => { if (me.events.some((e) => !e.seen)) void api("/seen", {}).catch(() => {}); }, [me.events[0]?.seq]);
-  const empty = !me.agents.length && !me.threads.length && !me.listings.length;
+  // Stays until the person leaves the page: the access text is shown only once and must not vanish.
+  const [empty] = useState(!me.agents.length && !me.threads.length && !me.listings.length);
   if (empty) {
     return (
       <section class="start">

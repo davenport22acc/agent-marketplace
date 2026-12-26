@@ -114,6 +114,7 @@ button, .nav a, .btn, .row { user-select: none; -webkit-user-select: none; -webk
 .row-status { grid-area: 2 / 2; align-self: start; line-height: 1.35; }
 .row.neg .row-num { grid-area: 1 / 3; align-self: center; justify-self: end; }
 .row.neg .row-rope { grid-area: 2 / 3; }
+@media (max-width: 379px) { .row.neg .row-rope { display: none; } .row.neg .row-num { grid-row: 1 / 3; } .practice { font-size: 13px; } }
 .row-cta { flex: none; max-width: 44%; color: var(--you); font-weight: 640; font-size: 15px; line-height: 1.25; text-align: right; }
 .row.done { color: var(--muted); }
 .row.act { min-height: 56px; color: var(--ink); }
@@ -187,7 +188,8 @@ button, .nav a, .btn, .row { user-select: none; -webkit-user-select: none; -webk
 .detail-head h1 { font-size: 24px; }
 .detail-head p { color: var(--muted); font-size: 15px; }
 .big-num { font: 700 30px/1 var(--display); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-.chart { padding: 12px 8px; }
+.chart { padding: 12px 8px 18px; }
+.chart .legend { padding: 0 14px; }
 .chart.link { display: block; }
 .talk { display: grid; gap: 14px; }
 .talk li { display: grid; gap: 3px; max-width: 86%; justify-items: start; }

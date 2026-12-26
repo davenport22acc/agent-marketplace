@@ -39,6 +39,7 @@ export function Ask({ a, thread, bare }: { a: Approval; thread?: Thread; bare?: 
         </header>
       )}
       {thread && thread.moves.some((m) => m.amount !== null) && <Rope moves={thread.moves} asking={thread.askingPrice} role={thread.role} currency={thread.currency} them={thread.with.name} floor={thread.minPrice} />}
+      {thread && thread.role === "seller" && <RopeLegend them={thread.with.name} seller />}
       <p class="ask-price"><strong>{money(a.amount, a.currency)}</strong><span>{t("asks", { x: money(a.askingPrice, a.currency) })}{a.minPrice !== undefined && <><br />{t("yourMin", { x: money(a.minPrice, a.currency) })}</>}</span></p>
       <ul class="reasons">
         {reasons.map((r) => <li key={r} class={r === "accept_needs_ok" ? "" : "warn"}>{r !== "accept_needs_ok" && <Icon name="alert" size={16} />}{has(`r_${r}`) && t(`r_${r}` as "r_below_floor")}</li>)}
@@ -70,9 +71,9 @@ export function Negotiation({ me, id }: { me: Me; id: string }) {
       {ask ? <Ask a={ask} thread={x} bare /> : x.currentOffer !== null && (
         <section class="card chart">
           <Rope moves={x.moves} asking={x.askingPrice} role={x.role} currency={x.currency} them={x.with.name} floor={x.minPrice} agreed={agreed} ended={!["open", "agreed"].includes(x.status)} celebrate={x.id} />
+          <RopeLegend them={x.with.name} seller={x.role === "seller"} />
         </section>
       )}
-      {x.currentOffer !== null && <RopeLegend them={x.with.name} seller={x.role === "seller"} />}
       {deal && <a class="btn main wide" href={`/deals/${deal.id}`}><span>{t("viewDeal")}</span></a>}
       {!me.user.practice && !deal && <a class="btn soft" href={`/l/${x.listingId}`}><span>{t("viewItem")}</span></a>}
       <section>
